@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+if [ ! -x .venv/bin/python ]; then
+    printf 'LMengine is not installed here. Run setup.command or ./setup.sh first.\n' >&2
+    exit 1
+fi
+exec .venv/bin/python -m littlebit_runtime.desktop "$@"

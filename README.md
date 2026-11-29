@@ -36,6 +36,44 @@ tested on an Apple M3 Pro. The shell launcher targets macOS and Linux.
 
 ## Install and launch
 
+### Desktop setup
+
+After cloning or extracting the repository, macOS users can double-click
+**setup.command**. On macOS or Linux, you can also run:
+
+```sh
+./setup.sh
+```
+
+Git, uv, and a C/C++ toolchain must already be installed. Setup creates the
+Python environment, installs dependencies, fetches pinned source, builds the
+native backend, and creates **LMengine.command** on your Desktop on macOS
+(`LMengine.sh` on Linux). Apple Silicon uses Metal and installs MLX support;
+other machines select CUDA when `nvcc` is available, otherwise CPU. Setup does
+not download models. Dependency installation and compilation need network
+access and can take several minutes.
+
+Double-click the Desktop command to start LMengine and open your default browser
+once the app is ready. Keep its Terminal window open; press **Ctrl+C** to stop
+the app. If the workspace is already running on the selected port, the launcher
+opens it without starting another server. The default web port is `8080`.
+
+For an existing installation, create or repair just the Desktop launcher with:
+
+```sh
+./setup.sh --launcher-only
+# Other options:
+./setup.sh --backend cpu --no-mlx
+./setup.sh --launcher-only --desktop-dir /path/to/Desktop
+./bin/lmengine-desktop --port 8085
+```
+
+The Desktop launcher points to this checkout. If you move the folder, rerun
+setup from its new location. Existing unrelated Desktop files are preserved;
+setup chooses a numbered filename when necessary.
+
+### Manual installation
+
 ```sh
 git clone https://github.com/IN1407/LMengine.git
 cd LMengine
@@ -177,7 +215,7 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest tests -q
 ```
 
-The latest full local run passed **111 tests and 24 subtests**. Tests cover
+The latest full local run passed **119 tests and 24 subtests**. Tests cover
 checkpoint handling, native/MLX comparisons, research adapters, downloads,
 chat serving, and local API lifecycle. Some tests require the corresponding
 source checkouts, builds, optional dependencies, and Apple GPU. Model-specific
