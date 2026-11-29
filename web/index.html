@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>LMengine</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/hub.css">
+  <link rel="stylesheet" href="/server.css">
+  <script src="/app.js" defer></script>
+  <script src="/hub.js" defer></script>
+  <script src="/server.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="icon-defs" aria-hidden="true">
+    <symbol id="i-mark" viewBox="0 0 32 32"><path d="M4 13 16 5l12 8-12 8zM4 19l12 8 12-8"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 13.5a4 4 0 0 1-4 4H9l-5 3v-12a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4z"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M10 3v3m4-3v3m7 4h-3m3 4h-3m-4 7v-3m-4 3v-3m-7-4h3m-3-4h3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="m6 12 6-6 6 6m-6-6v13"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 5v14"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-14-2 18"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 9 10-6 10 6-10 6zm1 5 9 5 9-5"/></symbol>
+  </svg>
+  <div id="layout">
+    <button id="scrim" aria-label="Close sidebar" hidden></button>
+    <aside id="sidebar" aria-label="Conversations and runtime">
+      <div class="brand"><span class="brand-mark"><svg><use href="#i-mark"/></svg></span><span>LMengine</span><button id="close-sidebar" class="icon-button" aria-label="Close sidebar"><svg><use href="#i-panel"/></svg></button></div>
+      <button id="new-chat"><svg><use href="#i-plus"/></svg>New conversation</button>
+      <button id="hub-open" type="button"><svg><use href="#i-spark"/></svg><span>Discover models</span></button>
+      <button id="server-open" type="button"><svg><use href="#i-code"/></svg><span>Local server</span></button>
+      <div class="section-label">Conversations</div>
+      <nav id="conversation-list" aria-label="Conversation history"></nav>
+      <section class="ssd-settings" aria-label="Memory settings">
+        <label class="ssd-switch"><span><svg><use href="#i-layers"/></svg>SSD offload</span><input id="ssd-toggle" type="checkbox" role="switch" aria-describedby="ssd-help"></label>
+        <p id="ssd-help">Checking model compatibility…</p>
+        <label class="ssd-budget" for="ssd-budget">RAM budget <span><input id="ssd-budget" type="number" min="2" max="1024" step="0.5" placeholder="Auto" aria-label="SSD RAM budget in GiB"> GiB</span></label>
+      </section>
+      <section class="telemetry" aria-label="Selected model statistics">
+        <div class="runtime-heading"><svg><use href="#i-chip"/></svg><strong>Runtime</strong><span id="runtime-status">Connecting</span></div>
+        <div id="runtime-model">—</div>
+        <dl><div><dt>Prompt tokens</dt><dd id="prompt-count">—</dd></div><div><dt>Generated tokens</dt><dd id="output-count">—</dd></div><div><dt>Generation speed</dt><dd id="speed">—</dd></div><div><dt>Model weights</dt><dd id="weights">—</dd></div><div><dt>Process memory</dt><dd id="memory">—</dd></div></dl>
+      </section>
+    </aside>
+    <main>
+      <header class="topbar"><div class="location"><button id="open-sidebar" class="icon-button" aria-label="Open sidebar"><svg><use href="#i-panel"/></svg></button><span class="location-prefix">Workspace <span class="slash">/</span></span><span id="chat-title">New conversation</span></div><label class="model-select"><svg><use href="#i-chip"/></svg><select id="models" aria-label="Model for this conversation"><option value="">Loading models…</option></select><svg class="down"><use href="#i-chevron"/></svg></label></header>
+      <div id="transcript" role="region" aria-label="Messages" tabindex="0">
+        <div id="empty-state">
+          <div class="hero-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+          <h1>Start a conversation</h1>
+          <p>Choose a model and send your first message.</p>
+          <div class="starters">
+            <button data-prompt="Explain how language models generate text."><svg><use href="#i-layers"/></svg>Explain a concept</button>
+            <button data-prompt="Help me review this code:"><svg><use href="#i-code"/></svg>Review code</button>
+            <button data-prompt="Help me brainstorm ideas for "><svg><use href="#i-spark"/></svg>Explore ideas</button>
+          </div>
+        </div>
+        <div id="messages"></div>
+      </div>
+      <footer><div class="composer-wrap"><div id="notice" role="status" hidden></div><form id="composer"><textarea id="prompt" rows="1" aria-label="Message" placeholder="Message your model…"></textarea><button id="send" type="submit" aria-label="Send message"><svg><use href="#i-arrow"/></svg><span class="stop-icon"></span></button></form><div class="composer-hint"><span><b>Return</b> to send <i>·</i> <b>Shift + Return</b> for a new line</span><span class="local-badge"><i></i> Local session</span></div></div></footer>
+    </main>
+  </div>
+  <dialog id="edit-dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-copy"></p><input id="dialog-input" maxlength="100" aria-label="Conversation title"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-action" value="confirm"></button></div></form></dialog>
+  <dialog id="hub-dialog" aria-labelledby="hub-title">
+    <div class="hub-shell">
+      <header class="hub-header"><div><div class="hub-eyebrow"><span></span> HUGGING FACE HUB</div><h2 id="hub-title">Discover models</h2><p>Find a model and bring it into your workspace.</p></div><button class="hub-close" type="button" aria-label="Close model discovery">×</button></header>
+      <div class="hub-body">
+        <div class="hub-main">
+          <form id="hub-search-form" class="hub-search"><label class="hub-search-input"><span aria-hidden="true">⌕</span><input id="hub-query" type="search" placeholder="Search models or organizations" aria-label="Search Hugging Face models"></label><label class="hub-format-label"><span class="hub-sr-only">Model format</span><select id="hub-format"><option value="gguf">GGUF</option><option value="all">All formats</option><option value="mlx">MLX</option></select></label><button class="hub-primary" type="submit">Search</button></form>
+          <div id="hub-content" aria-live="polite"></div>
+        </div>
+        <aside class="hub-downloads"><div class="hub-section-heading"><div><span class="hub-kicker">YOUR LIBRARY</span><h3>Downloads</h3></div><span class="hub-live-dot" title="Download status"></span></div><p class="hub-download-intro">Track downloads and add completed models to your conversations.</p><div id="hub-jobs" aria-live="polite"></div></aside>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="server-dialog" aria-labelledby="server-title">
+    <header class="server-header"><div><div class="server-kicker">LOCAL API</div><h2 id="server-title">Local server</h2><p>Connect your apps to models running on this computer.</p></div><button id="server-close" class="server-close" type="button" aria-label="Close local server">×</button></header>
+    <div class="server-body">
+      <div id="server-error" class="server-error" role="alert" hidden></div>
+      <section class="server-card"><div class="server-heading"><div><span class="server-kicker">CONNECTION</span><h3>Server settings</h3></div><span id="server-state" class="server-state">Checking…</span></div><div class="server-row"><label for="server-port">Port <input id="server-port" type="number" min="1" max="65535" step="1" value="1234"></label><button id="server-start" class="server-primary" type="button">Start server</button><button id="server-stop" class="server-secondary" type="button">Stop server</button></div><p>Runs on localhost. No API key required.</p><div class="server-copy-row"><div><span>BASE URL</span><code id="server-url">Start the server to get a URL</code></div><button id="server-copy-url" class="server-secondary" type="button">Copy</button></div></section>
+      <section class="server-card"><div class="server-heading"><div><span class="server-kicker">MODEL</span><h3>Server model</h3></div><span id="server-model-state" class="server-state">Unloaded</span></div><label class="server-label" for="server-model">Installed model</label><select id="server-model"><option value="">Loading models…</option></select><div id="server-ssd-options" class="server-ssd" hidden><label><input id="server-ssd" type="checkbox"> Use SSD offload</label><label id="server-budget-label" for="server-budget">RAM budget (GiB) <input id="server-budget" type="number" min="2" max="1024" step="0.5" placeholder="Auto"></label></div><div class="server-actions"><button id="server-load" class="server-primary" type="button">Load model</button><button id="server-unload" class="server-secondary" type="button">Unload model</button></div><p>The server uses a separate model worker from chat, so loading a model uses additional memory.</p><div class="server-copy-row"><div><span>LOADED MODEL ID</span><code id="server-model-id">No model loaded</code></div><button id="server-copy-model" class="server-secondary" type="button">Copy</button></div><div class="server-metrics"><div><span>MODEL WEIGHTS</span><strong id="server-weights">—</strong></div><div><span>PROCESS MEMORY</span><strong id="server-memory">—</strong></div></div></section>
+      <section class="server-card"><span class="server-kicker">QUICK START</span><h3>Make a request</h3><p>OpenAI-compatible endpoints include <code>/v1/models</code> and <code>/v1/chat/completions</code>, including streaming.</p><pre><code id="server-example"></code></pre><button id="server-copy-example" class="server-secondary" type="button">Copy example</button></section>
+    </div>
+  </dialog>
+</body>
+</html>

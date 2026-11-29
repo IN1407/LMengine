@@ -1,0 +1,11 @@
+{
+  "based": {"url": "https://github.com/HazyResearch/based", "commit": "32c1bd4e09c8f7f718b0ed3f2e0a333908297879"},
+  "torchscale": {"url": "https://github.com/microsoft/torchscale", "commit": "4d1e0e82e5adf86dd424f1463192635b73fc8efc"},
+  "HGRN2": {"url": "https://github.com/OpenNLPLab/HGRN2", "commit": "b154c396a85b0bf3f190490fddaf240aab791949"},
+  "flash-linear-attention": {"url": "https://github.com/fla-org/flash-linear-attention", "commit": "0d42d7ee9ffe88f42f7e2b08d81cd0f5b067f052"},
+  "unilm": {"url": "https://github.com/microsoft/unilm", "commit": "31c5b904ca1bf2afb4c234a6675c683a4e5fc7cd"},
+  "stripedhyena": {"url": "https://github.com/togethercomputer/stripedhyena", "commit": "7e13f618027fea9625be1f2d2d94f9a361f6bd02"},
+  "transformer-xl": {"url": "https://github.com/kimiyoung/transformer-xl", "commit": "44781ed21dbaec88b280f74d9ae2877f52b492a5"},
+  "megalodon": {"url": "https://github.com/XuezheMax/megalodon", "commit": "cff8ba5f607a2176bbd0166afc09842984433f93"},
+  "ttt-lm-pytorch": {"url": "https://github.com/test-time-training/ttt-lm-pytorch", "commit": "cd831db10c8c9a0f6340f02da5613316a8a92b67"}
+}

@@ -1,0 +1,31 @@
+#server-open { display:flex; align-items:center; gap:10px; width:100%; padding:11px 13px; margin:-16px 0 24px; border:1px solid #294761; border-radius:9px; color:#cce6ff; background:#12263a; text-align:left; font-size:14px; font-weight:600 }
+#server-open:hover { background:#193650; border-color:#4d92be }
+#server-open svg { color:#6cc8ff; width:17px }
+#server-dialog { width:min(780px,calc(100vw - 32px)); max-width:none; max-height:calc(100dvh - 32px); padding:0; overflow:auto; border:1px solid #304b66; border-radius:18px; background:#0b1523; color:#e6f2ff }
+#server-dialog::backdrop { background:#020710cb; backdrop-filter:blur(4px) }
+.server-header { display:flex; justify-content:space-between; gap:20px; padding:26px 30px; background:radial-gradient(ellipse at 20% 0%,#173859,#101e30 60%); border-bottom:1px solid #263d55 }
+.server-kicker,.server-copy-row span,.server-metrics span { color:#79b9e2; font-size:11px; font-weight:700; letter-spacing:.12em }
+#server-dialog h2 { margin:8px 0 5px; font-size:28px; letter-spacing:-.04em }
+#server-dialog h3 { margin:5px 0 12px; font-size:17px }
+#server-dialog p { margin:10px 0; color:#9db2c8; font-size:14px; line-height:1.5 }
+.server-close { align-self:flex-start; width:36px; height:36px; border:1px solid #38516a; border-radius:9px; background:#13273b; color:#c9def0; font-size:24px; line-height:1 }
+.server-body { display:grid; gap:14px; padding:22px 30px 30px }
+.server-card { padding:18px; border:1px solid #29435c; border-radius:12px; background:#102035 }
+.server-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px }
+.server-state { padding:5px 9px; border:1px solid #42566b; border-radius:20px; color:#aec1d4; font-size:12px; white-space:nowrap }
+.server-state.active { color:#83e8cc; border-color:#286d62; background:#133d3a }
+.server-row,.server-actions { display:flex; align-items:end; flex-wrap:wrap; gap:9px }
+.server-row label,.server-label,.server-ssd label { color:#bed1e4; font-size:13px }
+#server-dialog input[type=number],#server-dialog select { display:block; width:100%; margin-top:6px; padding:9px 10px; border:1px solid #3b5570; border-radius:8px; background:#091725; color:#e6f2ff; font-size:14px }
+.server-row label { width:120px }
+.server-primary,.server-secondary { padding:9px 13px; border-radius:8px; font-size:13px; font-weight:650 }
+.server-primary { border:1px solid #40a8ed; color:white; background:linear-gradient(120deg,#1374df,#168fe8) }
+.server-secondary { border:1px solid #385571; color:#cde2f4; background:#172b40 }
+.server-primary:disabled,.server-secondary:disabled { opacity:.45 }
+.server-copy-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px; margin-top:14px; border:1px solid #29455e; border-radius:8px; background:#0a1929 }
+.server-copy-row div { min-width:0 }.server-copy-row span,.server-copy-row code { display:block }.server-copy-row code { margin-top:5px; color:#d9edff; overflow-wrap:anywhere }
+.server-ssd { display:flex; flex-wrap:wrap; align-items:center; gap:15px; margin:14px 0 }.server-ssd[hidden] { display:none }.server-ssd input[type=checkbox] { width:auto; accent-color:#39aeef }.server-ssd input[type=number] { max-width:120px }
+.server-actions { margin-top:14px }.server-metrics { display:flex; gap:36px; margin-top:16px }.server-metrics strong { display:block; margin-top:5px; font-size:14px }
+.server-error { padding:12px; border:1px solid #805354; border-radius:9px; color:#ffd4d1; background:#372427; overflow-wrap:anywhere }
+#server-dialog pre { overflow:auto; padding:14px; border:1px solid #29455e; border-radius:8px; background:#071421; color:#b8dfff; font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere }
+@media (max-width:600px) { .server-header { padding:22px 18px }.server-body { padding:16px }.server-card { padding:15px }.server-row label { width:100% } }

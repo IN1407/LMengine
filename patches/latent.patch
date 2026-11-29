@@ -1,0 +1,213 @@
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d..a6de7e4 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -29,6 +29,7 @@ else()
+     add_subdirectory(retrieval)
+     add_subdirectory(simple)
+     add_subdirectory(simple-chat)
++    add_subdirectory(latent)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
+     add_subdirectory(gen-docs)
+diff --git a/examples/latent/CMakeLists.txt b/examples/latent/CMakeLists.txt
+new file mode 100644
+index 0000000..2609b4e
+--- /dev/null
++++ b/examples/latent/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET llama-latent)
++add_executable(${TARGET} latent.cpp)
++target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++install(TARGETS ${TARGET} RUNTIME)
+diff --git a/examples/latent/latent.cpp b/examples/latent/latent.cpp
+new file mode 100644
+index 0000000..c109edc
+--- /dev/null
++++ b/examples/latent/latent.cpp
+@@ -0,0 +1,184 @@
++// Coconut-style continuous thought through the public token/embedding batch API.
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++struct options {
++    std::string model, prompt, ids, trace;
++    int steps = 6, predict = 128, gpu = 0, start = -1, end = -1;
++    bool experimental = false;
++};
++
++static int number(const std::string & value) {
++    size_t used;
++    int result = std::stoi(value, &used);
++    if (used != value.size()) throw std::runtime_error("expected an integer");
++    return result;
++}
++
++static options parse(int argc, char ** argv) {
++    options o;
++    for (int i = 1; i < argc; ++i) {
++        std::string key = argv[i];
++        if (key == "--help" || key == "-h") {
++            std::cout << "llama-latent --model FILE --prompt TEXT --latent-steps N\n"
++                         "  --start-token-id N --end-token-id N   trained latent markers\n"
++                         "  --experimental-no-markers             probe ordinary weights\n"
++                         "  --n-predict N --gpu-layers N --token-ids N,N,... --trace FILE\n"
++                         "Greedy decoding; trace records hidden states and logits as float32.\n"
++                         "Useful latent reasoning requires a checkpoint trained for it.\n";
++            std::exit(0);
++        }
++        if (key == "--experimental-no-markers") { o.experimental = true; continue; }
++        if (i + 1 >= argc) throw std::runtime_error("missing argument for " + key);
++        std::string value = argv[++i];
++        if (key == "--model" || key == "-m") o.model = value;
++        else if (key == "--prompt" || key == "-p") o.prompt = value;
++        else if (key == "--token-ids") o.ids = value;
++        else if (key == "--trace") o.trace = value;
++        else if (key == "--latent-steps") o.steps = number(value);
++        else if (key == "--n-predict" || key == "-n") o.predict = number(value);
++        else if (key == "--gpu-layers" || key == "-ngl") o.gpu = number(value);
++        else if (key == "--start-token-id") o.start = number(value);
++        else if (key == "--end-token-id") o.end = number(value);
++        else throw std::runtime_error("unknown option " + key);
++    }
++    if (o.model.empty() || o.steps < 0 || o.steps > 1024 || o.predict < 0 || o.predict > 1048576 ||
++        o.start < -1 || o.end < -1 || o.gpu < 0)
++        throw std::runtime_error("invalid model, count or token id");
++    if (o.steps && !o.experimental && (o.start < 0 || o.end < 0))
++        throw std::runtime_error("provide both trained marker token IDs or --experimental-no-markers");
++    return o;
++}
++
++int main(int argc, char ** argv) {
++    llama_backend_init();
++    int result = 0;
++    try {
++        const auto o = parse(argc, argv);
++        auto mp = llama_model_default_params();
++        mp.n_gpu_layers = o.gpu;
++        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
++            llama_model_load_from_file(o.model.c_str(), mp), llama_model_free);
++        if (!model) throw std::runtime_error("model load failed");
++        char arch[128] = {};
++        llama_model_meta_val_str(model.get(), "general.architecture", arch, sizeof(arch));
++        const std::string architecture = arch;
++        if (architecture != "gpt2" && architecture != "llama" && architecture != "qwen2" && architecture != "qwen3")
++            throw std::runtime_error("latent feedback validated only for GPT-2, Llama, Qwen2 and Qwen3 graph layouts");
++        const int width = llama_model_n_embd_inp(model.get());
++        if (width != llama_model_n_embd_out(model.get()))
++            throw std::runtime_error("hidden output width must equal input embedding width");
++        const auto * vocab = llama_model_get_vocab(model.get());
++        const int count = llama_vocab_n_tokens(vocab);
++        if (o.start >= count || o.end >= count) throw std::runtime_error("marker token out of vocabulary");
++        std::vector<llama_token> tokens;
++        if (!o.ids.empty()) {
++            size_t offset = 0;
++            while (offset < o.ids.size()) {
++                size_t end = o.ids.find(',', offset);
++                int id = number(o.ids.substr(offset, end - offset));
++                if (id < 0 || id >= count) throw std::runtime_error("prompt token out of vocabulary");
++                tokens.push_back(id);
++                if (end == std::string::npos) break;
++                offset = end + 1;
++            }
++        } else {
++            int n = -llama_tokenize(vocab, o.prompt.data(), o.prompt.size(), nullptr, 0, true, true);
++            if (n <= 0) throw std::runtime_error("prompt is empty");
++            tokens.resize(n);
++            int written = llama_tokenize(vocab, o.prompt.data(), o.prompt.size(), tokens.data(), n, true, true);
++            if (written < 0) throw std::runtime_error("tokenization failed");
++            tokens.resize(written);
++        }
++        if (o.steps && o.start >= 0) tokens.push_back(o.start);
++        if (tokens.empty()) throw std::runtime_error("prompt is empty");
++        auto cp = llama_context_default_params();
++        cp.n_ctx = tokens.size() + o.steps + (o.steps && o.end >= 0 ? 1 : 0) + o.predict + 8;
++        cp.n_batch = std::max<size_t>(tokens.size(), 1);
++        cp.n_ubatch = cp.n_batch;
++        cp.embeddings = true;
++        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
++        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cp), llama_free);
++        if (!ctx) throw std::runtime_error("context creation failed");
++        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
++            llama_batch_ext_init(ctx.get()), llama_batch_ext_free);
++        if (!batch) throw std::runtime_error("batch allocation failed");
++        llama_pos pos = 0;
++        auto add_token = [&](llama_token token) {
++            int idx = llama_batch_ext_add_token(batch.get(), 0, token);
++            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos)) throw std::runtime_error("batch insertion failed");
++            ++pos;
++            return idx;
++        };
++        for (auto token : tokens) add_token(token);
++        llama_batch_ext_set_output_logits(batch.get(), tokens.size() - 1, true);
++        std::ofstream trace;
++        if (!o.trace.empty()) {
++            trace.open(o.trace, std::ios::binary | std::ios::trunc);
++            if (!trace) throw std::runtime_error("cannot open trace");
++        }
++        auto process = [&]() {
++            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) throw std::runtime_error("decode failed");
++            float * hidden = llama_get_embeddings_ith(ctx.get(), -1);
++            float * logits = llama_get_logits_ith(ctx.get(), -1);
++            if (!hidden || !logits) throw std::runtime_error("model did not expose hidden states and logits");
++            if (!std::all_of(hidden, hidden + width, [](float x) { return std::isfinite(x); }))
++                throw std::runtime_error("latent state contains nonfinite values");
++            if (trace.is_open()) {
++                trace.write(reinterpret_cast<char *>(hidden), width * sizeof(float));
++                trace.write(reinterpret_cast<char *>(logits), count * sizeof(float));
++                if (!trace) throw std::runtime_error("trace write failed");
++            }
++        };
++        process();
++        for (int step = 0; step < o.steps; ++step) {
++            float * hidden = llama_get_embeddings_ith(ctx.get(), -1);
++            std::vector<float> feedback(hidden, hidden + width);
++            llama_batch_ext_clear(batch.get());
++            const int idx = llama_batch_ext_add_embd(batch.get(), 0, {feedback.data(), 1, size_t(width)});
++            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos)) throw std::runtime_error("embedding batch failed");
++            ++pos;
++            llama_batch_ext_set_output_logits(batch.get(), idx, true);
++            process();
++        }
++        if (o.steps && o.end >= 0) {
++            llama_batch_ext_clear(batch.get());
++            int idx = add_token(o.end);
++            llama_batch_ext_set_output_logits(batch.get(), idx, true);
++            process();
++        }
++        std::cerr << "latent_steps=" << o.steps << " hidden_width=" << width << " vocabulary=" << count << '\n';
++        for (int generated = 0; generated < o.predict; ++generated) {
++            const float * logits = llama_get_logits_ith(ctx.get(), -1);
++            const llama_token id = std::max_element(logits, logits + count) - logits;
++            if (llama_vocab_is_eog(vocab, id)) break;
++            std::vector<char> piece(256);
++            int size = llama_token_to_piece(vocab, id, piece.data(), piece.size(), 0, true);
++            if (size < 0) { piece.resize(-size); size = llama_token_to_piece(vocab, id, piece.data(), piece.size(), 0, true); }
++            if (size < 0) throw std::runtime_error("token decoding failed");
++            std::cout.write(piece.data(), size).flush();
++            if (generated + 1 < o.predict) {
++                llama_batch_ext_clear(batch.get());
++                int idx = add_token(id);
++                llama_batch_ext_set_output_logits(batch.get(), idx, true);
++                process();
++            }
++        }
++        std::cout << '\n';
++    } catch (const std::exception & e) {
++        std::cerr << "llama-latent: " << e.what() << '\n';
++        result = 1;
++    }
++    llama_backend_free();
++    return result;
++}

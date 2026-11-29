@@ -1,0 +1,647 @@
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 253a18f..5a25c3b 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -17,6 +17,7 @@ __all__ = [
+ 
+ 
+ TEXT_MODEL_MAP: dict[str, str] = {
++    "OPTForCausalLM": "opt",
+     "NEOChatModel": "sensenova_u1",
+     "AfmoeForCausalLM": "afmoe",
+     "LagunaForCausalLM": "laguna",
+diff --git a/conversion/opt.py b/conversion/opt.py
+new file mode 100644
+index 0000000..0b07bcf
+--- /dev/null
++++ b/conversion/opt.py
+@@ -0,0 +1,29 @@
++from typing import Iterable
++
++import gguf
++from torch import Tensor
++
++from .base import ModelBase, TextModel
++
++
++@ModelBase.register("OPTForCausalLM")
++class OPTModel(TextModel):
++    model_arch = gguf.MODEL_ARCH.OPT
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_feed_forward_length(self.hparams["ffn_dim"])
++        self.gguf_writer.add_embedding_length_out(self.hparams.get("word_embed_proj_dim", self.hparams["hidden_size"]))
++        if not any(k in self.hparams for k in ("layer_norm_eps", "layer_norm_epsilon", "norm_epsilon")):
++            self.gguf_writer.add_layer_norm_eps(1e-5)
++        pre_norm = self.hparams.get("do_layer_norm_before", True)
++        self.gguf_writer.add_bool("opt.pre_norm", pre_norm)
++        self.gguf_writer.add_bool("opt.final_norm", pre_norm and not self.hparams.get("_remove_final_layer_norm", False))
++        self.gguf_writer.add_bool("opt.norm_affine", self.hparams.get("layer_norm_elementwise_affine", True))
++        self.gguf_writer.add_string("opt.activation", self.hparams.get("activation_function", "relu"))
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name.endswith("embed_positions.weight"):
++            # OPT reserves rows 0 and 1. ggml position IDs start at zero.
++            data_torch = data_torch[2:]
++        yield from super().modify_tensors(data_torch, name, bid)
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index f36566a..dbdf965 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -609,6 +609,7 @@ class MODEL_ARCH(IntEnum):
+     FALCON_H1        = auto()
+     BAICHUAN         = auto()
+     GROK             = auto()
++    OPT              = auto()
+     GPT2             = auto()
+     GPTJ             = auto()
+     GPTNEOX          = auto()
+@@ -799,6 +800,8 @@ class VISION_PROJECTOR_TYPE(IntEnum):
+ class MODEL_TENSOR(IntEnum):
+     TOKEN_EMBD           = auto()
+     TOKEN_EMBD_NORM      = auto()
++    OPT_PROJ_IN          = auto()
++    OPT_PROJ_OUT         = auto()
+     TOKEN_EMBD_PROJ      = auto()
+     MASKED_EMBD_CENTROIDS= auto()
+     MASKED_EMBD_ORDERING = auto()
+@@ -1609,6 +1612,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.FALCON:           "falcon",
+     MODEL_ARCH.BAICHUAN:         "baichuan",
+     MODEL_ARCH.GROK:             "grok",
++    MODEL_ARCH.OPT:              "opt",
+     MODEL_ARCH.GPT2:             "gpt2",
+     MODEL_ARCH.GPTJ:             "gptj",
+     MODEL_ARCH.GPTNEOX:          "gptneox",
+@@ -1798,6 +1802,8 @@ VISION_PROJECTOR_TYPE_NAMES: dict[VISION_PROJECTOR_TYPE, str] = {
+ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.TOKEN_EMBD:                "token_embd",
+     MODEL_TENSOR.TOKEN_EMBD_NORM:           "token_embd_norm",
++    MODEL_TENSOR.OPT_PROJ_IN:               "opt_proj_in",
++    MODEL_TENSOR.OPT_PROJ_OUT:              "opt_proj_out",
+     MODEL_TENSOR.TOKEN_EMBD_PROJ:           "token_embd_proj",
+     MODEL_TENSOR.TOKEN_TYPES:               "token_types",
+     MODEL_TENSOR.MASKED_EMBD_CENTROIDS:     "masked_embd_centroids",
+@@ -3917,6 +3923,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.FFN_UP,
+         MODEL_TENSOR.FFN_POST_NORM,
+     ],
++    MODEL_ARCH.OPT: [
++        MODEL_TENSOR.TOKEN_EMBD, MODEL_TENSOR.POS_EMBD, MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.OPT_PROJ_IN, MODEL_TENSOR.OPT_PROJ_OUT, MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.ATTN_NORM, MODEL_TENSOR.ATTN_Q, MODEL_TENSOR.ATTN_K, MODEL_TENSOR.ATTN_V,
++        MODEL_TENSOR.ATTN_OUT, MODEL_TENSOR.FFN_NORM, MODEL_TENSOR.FFN_UP, MODEL_TENSOR.FFN_DOWN,
++    ],
+     MODEL_ARCH.GPT2: [
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.POS_EMBD,
+diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
+index d48d46b..57c46b5 100644
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -7,8 +7,12 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
+ 
+ class TensorNameMap:
+     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
++        MODEL_TENSOR.OPT_PROJ_IN: ("model.decoder.project_in",),
++        MODEL_TENSOR.OPT_PROJ_OUT: ("model.decoder.project_out",),
++
+         # Token embeddings
+         MODEL_TENSOR.TOKEN_EMBD: (
++            "model.decoder.embed_tokens",  # opt
+             "gpt_neox.embed_in",                         # gptneox
+             "transformer.wte",                           # gpt2 gpt-j mpt refact qwen dbrx jais exaone
+             "transformer.word_embeddings",               # falcon
+@@ -72,6 +76,7 @@ class TensorNameMap:
+ 
+         # Position embeddings
+         MODEL_TENSOR.POS_EMBD: (
++            "model.decoder.embed_positions",  # opt
+             "transformer.wpe",                 # gpt2
+             "embeddings.position_embeddings",  # bert
+             "wpe",                             # gpt2
+@@ -102,6 +107,7 @@ class TensorNameMap:
+         ),
+         # Output norm
+         MODEL_TENSOR.OUTPUT_NORM: (
++            "model.decoder.final_layer_norm",  # opt
+             "gpt_neox.final_layer_norm",               # gptneox
+             "transformer.ln_f",                        # gpt2 gpt-j falcon jais exaone
+             "model.norm",                              # llama-hf baichuan internlm2 olmoe olmo2 phimoe plamo2
+@@ -236,6 +242,7 @@ class TensorNameMap:
+     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+         # Attention norm
+         MODEL_TENSOR.ATTN_NORM: (
++            "model.decoder.layers.{bid}.self_attn_layer_norm",  # opt
+             "layers.{bid}.mixer_connection.norm",                   # metis16
+             "model.lilicorr.layers.{bid}.attn_norm",                # lilicorr
+             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
+@@ -314,6 +321,7 @@ class TensorNameMap:
+ 
+         # Attention query
+         MODEL_TENSOR.ATTN_Q: (
++            "model.decoder.layers.{bid}.self_attn.q_proj",  # opt
+             "model.layers.{bid}.self_attn.q_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.q_proj",                       # bailingmoe3
+             "layers.{bid}.self_attn.q_proj",                             # embeddinggemma
+@@ -336,6 +344,7 @@ class TensorNameMap:
+ 
+         # Attention key
+         MODEL_TENSOR.ATTN_K: (
++            "model.decoder.layers.{bid}.self_attn.k_proj",  # opt
+             "model.layers.{bid}.self_attn.k_proj",                     # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.k_proj",                     # bailingmoe3
+             "layers.{bid}.self_attn.k_proj",                           # embeddinggemma
+@@ -359,6 +368,7 @@ class TensorNameMap:
+ 
+         # Attention value
+         MODEL_TENSOR.ATTN_V: (
++            "model.decoder.layers.{bid}.self_attn.v_proj",  # opt
+             "model.layers.{bid}.self_attn.v_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
+             "model.layers.{bid}.attention.v_proj",                       # bailingmoe3
+             "layers.{bid}.self_attn.v_proj",                             # embeddinggemma
+@@ -381,6 +391,7 @@ class TensorNameMap:
+ 
+         # Attention output
+         MODEL_TENSOR.ATTN_OUT: (
++            "model.decoder.layers.{bid}.self_attn.out_proj",  # opt
+             "model.lilicorr.layers.{bid}.attn.out_proj",                    # lilicorr
+             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
+             "transformer.h.{bid}.attn.c_proj",                              # gpt2 refact qwen jais
+@@ -545,6 +556,7 @@ class TensorNameMap:
+ 
+         # Feed-forward norm
+         MODEL_TENSOR.FFN_NORM: (
++            "model.decoder.layers.{bid}.final_layer_norm",  # opt
+             "layers.{bid}.moe_connection.norm",                              # metis16
+             "model.lilicorr.layers.{bid}.mlp_norm",                          # lilicorr
+             "model.lilicorr.feature_mlp.{bid}.norm",                         # lilicorr
+@@ -662,6 +674,7 @@ class TensorNameMap:
+ 
+         # Feed-forward up
+         MODEL_TENSOR.FFN_UP: (
++            "model.decoder.layers.{bid}.fc1",  # opt
+             "model.lilicorr.layers.{bid}.mlp.up_proj",                # lilicorr
+             "model.lilicorr.feature_mlp.{bid}.up_proj",               # lilicorr
+             "gpt_neox.layers.{bid}.mlp.dense_h_to_4h",                # gptneox
+@@ -900,6 +913,7 @@ class TensorNameMap:
+ 
+         # Feed-forward down
+         MODEL_TENSOR.FFN_DOWN: (
++            "model.decoder.layers.{bid}.fc2",  # opt
+             "model.lilicorr.layers.{bid}.mlp.down_proj",              # lilicorr
+             "model.lilicorr.feature_mlp.{bid}.down_proj",             # lilicorr
+             "gpt_neox.layers.{bid}.mlp.dense_4h_to_h",                # gptneox
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 824601e..091b176 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -331,6 +331,16 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+ 
+         // device buft and device ctx
+         const auto * model_tensor = model.get_tensor(name.c_str());
++        const auto * storage_tensor = model_tensor;
++        if (!model_tensor) {
++            for (const auto & projection : model.littlebit) {
++                if (name == projection.first->name) {
++                    model_tensor = projection.first;
++                    storage_tensor = projection.second.front().v;
++                    break;
++                }
++            }
++        }
+         if (!model_tensor) {
+             throw std::runtime_error("LoRA tensor '" + name + "' does not exist in base model (hint: maybe wrong base model?)");
+         }
+@@ -340,7 +350,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
+             throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
+         }
+ 
+-        auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
++        auto * buft = ggml_backend_buffer_get_type(storage_tensor->buffer);
+ 
+         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
+         for (auto & ex : buft_extra) {
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 1c90b21..6ccfbaa 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -13,6 +13,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_DECI,             "deci"             },
+     { LLM_ARCH_FALCON,           "falcon"           },
+     { LLM_ARCH_GROK,             "grok"             },
++    { LLM_ARCH_OPT,              "opt"              },
+     { LLM_ARCH_GPT2,             "gpt2"             },
+     { LLM_ARCH_GPTJ,             "gptj"             },
+     { LLM_ARCH_GPTNEOX,          "gptneox"          },
+@@ -631,6 +632,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_LAYER_OUT_SCALE,                        "blk.%d.layer_output_scale" },
+     { LLM_TENSOR_ATTN_VRES_LAMBDA,                       "blk.%d.attn_vres_lambda" },
+     { LLM_TENSOR_ATTN_OUT_NORM,                          "blk.%d.attn_output_norm" },
++    { LLM_TENSOR_OPT_PROJ_IN,                            "opt_proj_in" },
++    { LLM_TENSOR_OPT_PROJ_OUT,                           "opt_proj_out" },
+     { LLM_TENSOR_POS_EMBD,                               "position_embd" },
+     { LLM_TENSOR_FFN_ACT,                                "blk.%d.ffn.act" },
+     { LLM_TENSOR_TOKEN_EMBD_NORM,                        "token_embd_norm" },
+@@ -941,6 +944,8 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+ //
+ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_TOKEN_EMBD,                 {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_OPT_PROJ_IN,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_OPT_PROJ_OUT,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_POS_EMBD,                   {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_TOKEN_TYPES,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_HRM_Z_L_INIT,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_ADD}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index a8c0fdf..5a8ef3f 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -189,6 +189,7 @@ enum llm_arch {
+     LLM_ARCH_RICURSIVE,
+     LLM_ARCH_INKLING2,
+     LLM_ARCH_DOMYN_EDGE,
++    LLM_ARCH_OPT,
+     LLM_ARCH_UNKNOWN,
+ };
+ 
+@@ -537,6 +538,8 @@ enum llm_tensor {
+     LLM_TENSOR_TOKEN_EMBD,
+     LLM_TENSOR_TOKEN_EMBD_NORM,
+     LLM_TENSOR_TOKEN_EMBD_PROJ,
++    LLM_TENSOR_OPT_PROJ_IN,
++    LLM_TENSOR_OPT_PROJ_OUT,
+     LLM_TENSOR_TOKEN_TYPES,
+     LLM_TENSOR_POS_EMBD,
+     LLM_TENSOR_DENSE_2_OUT,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 269b920..6bf293f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1809,14 +1809,34 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+           ggml_tensor * w,
+           ggml_tensor * cur,
+           ggml_tensor * w_s) const {
+-    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+-    ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+-
+-    prec_policy.apply(res);
++    ggml_tensor * res = nullptr;
++    auto it = model.littlebit.find(w);
++    if (it != model.littlebit.end()) {
++        auto project = [&](ggml_tensor * factor, ggml_tensor * x) {
++            // Q1_0 rows need whole blocks. Only the activations need zero padding.
++            int pad = int(factor->ne[0] - x->ne[0]);
++            if (pad) {
++                x = ggml_pad(ctx0, x, pad, 0, 0, 0);
++            }
++            auto * y = ggml_mul_mat(ctx0, factor, x);
++            prec_policy.apply(y);
++            return y;
++        };
++        for (const auto & b : it->second) {
++            auto * x = ggml_mul(ctx0, cur, b.input_scale);
++            x = ggml_mul(ctx0, project(b.v, x), b.middle_scale);
++            x = ggml_mul(ctx0, project(b.u, x), b.output_scale);
++            res = res ? ggml_add(ctx0, res, x) : x;
++        }
++    } else {
++        // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
++        ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++        res = ggml_mul_mat(ctx0, w, cur_mm);
+ 
+-    if (w->type == GGML_TYPE_NVFP4) {
+-        ggml_prec_set_acc(res, GGML_PREC_BF16);
++        prec_policy.apply(res);
++        if (w->type == GGML_TYPE_NVFP4) {
++            ggml_prec_set_acc(res, GGML_PREC_BF16);
++        }
+     }
+ 
+     if (w_s) {
+@@ -2889,6 +2909,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+             cur = ggml_add(ctx0, cur, inpL_delta);
+         }
+ 
++        if (model.tok_embd_projection) {
++            cur = build_lora_mm(model.tok_embd_projection, cur);
++        }
+         if (n_embd_inp != n_embd) {
+             cur = ggml_pad(ctx0, cur, hparams.n_embd_inp() - n_embd, 0, 0, 0);
+         }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 808fb44..7b906bd 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1285,6 +1285,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         ggml_op op;
+         if (tn.suffix != nullptr && strcmp(tn.suffix, "bias") == 0) {
+             op = info.op == GGML_OP_MUL_MAT_ID ? GGML_OP_ADD_ID : GGML_OP_ADD;
++        } else if (tn.suffix && strncmp(tn.suffix, "lb_", 3) == 0 && t_meta->type == GGML_TYPE_F32) {
++            op = GGML_OP_MUL;
+         } else if (hparams.router_layer >= 0 && tn.suffix != nullptr &&
+                 (strcmp(tn.suffix, "lora_a") == 0 || strcmp(tn.suffix, "lora_b") == 0)) {
+             op = GGML_OP_MUL_MAT_ID;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index ec0820a..a1be2a1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -144,6 +144,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_plamo2(params);
+         case LLM_ARCH_PLAMO3:
+             return new llama_model_plamo3(params);
++        case LLM_ARCH_OPT:
++            return new llama_model_opt(params);
+         case LLM_ARCH_GPT2:
+             return new llama_model_gpt2(params);
+         case LLM_ARCH_CODESHELL:
+@@ -1384,6 +1386,8 @@ struct llama_model::impl {
+     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
+     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+ 
++    ggml_context_ptr littlebit_meta;
++
+     buft_list_t cpu_buft_list;
+     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
+ 
+@@ -2545,9 +2549,86 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
+         // blocks that are not model layers (e.g. the blocks of a head) go with the output
+         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
+     }
+-    return ml.create_tensor(
+-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+-        tn, ne, flags);
++    auto load = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & dims, int tensor_flags) {
++        return ml.create_tensor(
++            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
++            name, dims, tensor_flags);
++    };
++
++    if (ne.size() != 2 || !tn.suffix || strcmp(tn.suffix, "weight") != 0 || (flags & TENSOR_SKIP)) {
++        return load(tn, ne, flags);
++    }
++    switch (tn.tensor) {
++        case LLM_TENSOR_ATTN_Q:
++        case LLM_TENSOR_ATTN_K:
++        case LLM_TENSOR_ATTN_V:
++        case LLM_TENSOR_ATTN_QKV:
++        case LLM_TENSOR_ATTN_OUT:
++        case LLM_TENSOR_FFN_GATE:
++        case LLM_TENSOR_FFN_UP:
++        case LLM_TENSOR_FFN_DOWN:
++        case LLM_TENSOR_OPT_PROJ_IN:
++        case LLM_TENSOR_OPT_PROJ_OUT:
++        case LLM_TENSOR_OUTPUT:
++            break;
++        default:
++            return load(tn, ne, flags);
++    }
++
++    auto name = [&](const char * suffix) {
++        return LLM_TN_IMPL(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
++    };
++    if (!ml.get_tensor_meta(name("lb_v").str().c_str())) {
++        return load(tn, ne, flags);
++    }
++    if (ml.get_tensor_meta(tn.str().c_str())) {
++        throw std::runtime_error("both dense and LittleBit weights supplied for " + tn.str());
++    }
++    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
++        throw std::runtime_error("LittleBit projections support layer or row GPU splitting; use --split-mode layer or row");
++    }
++
++    const int64_t n_in = ne.begin()[0], n_out = ne.begin()[1];
++    const int64_t block = ggml_blck_size(GGML_TYPE_Q1_0);
++    auto padded = [block](int64_t n) { return ((n + block - 1) / block) * block; };
++    auto branch = [&](bool residual) {
++        auto load_part = [&](const char * suffix, const std::initializer_list<int64_t> & dims, ggml_type type) {
++            std::string key = suffix;
++            if (residual) {
++                key += "_r";
++            }
++            auto part_name = name(key.c_str());
++            if (ml.require_tensor_meta(part_name.str())->type != type) {
++                throw std::runtime_error("unexpected type for " + part_name.str() + ", expected " + ggml_type_name(type));
++            }
++            return load(part_name, dims, 0);
++        };
++        int64_t rank = ml.require_tensor_meta(name(residual ? "lb_v_r" : "lb_v").str())->ne[1];
++        llama_littlebit_branch b {};
++        b.v            = load_part("lb_v",   {padded(n_in), rank},  GGML_TYPE_Q1_0);
++        b.u            = load_part("lb_u",   {padded(rank), n_out}, GGML_TYPE_Q1_0);
++        b.input_scale  = load_part("lb_in",  {n_in},                GGML_TYPE_F32);
++        b.middle_scale = load_part("lb_mid", {rank},                GGML_TYPE_F32);
++        b.output_scale = load_part("lb_out", {n_out},               GGML_TYPE_F32);
++        return b;
++    };
++    std::vector<llama_littlebit_branch> branches {branch(false)};
++    if (ml.get_tensor_meta(name("lb_v_r").str().c_str())) {
++        branches.push_back(branch(true));
++    }
++
++    if (!pimpl->littlebit_meta) {
++        // Each logical projection accounts for at least five physical GGUF tensors.
++        const size_t size = ggml_tensor_overhead() * (1 + ml.n_tensors / 5);
++        pimpl->littlebit_meta.reset(ggml_init({size, nullptr, true}));
++        if (!pimpl->littlebit_meta) {
++            throw std::runtime_error("failed to allocate LittleBit tensor metadata");
++        }
++    }
++    auto * logical = ggml_new_tensor_2d(pimpl->littlebit_meta.get(), GGML_TYPE_F32, n_in, n_out);
++    ggml_set_name(logical, tn.str().c_str());
++    littlebit.emplace(logical, std::move(branches));
++    return logical;
+ }
+ 
+ std::string llama_model::arch_name() const {
+@@ -3709,6 +3790,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+     switch (model->arch) {
+         // these models do not use RoPE
+         case LLM_ARCH_CLIP:
++        case LLM_ARCH_OPT:
+         case LLM_ARCH_GPT2:
+         case LLM_ARCH_GPTJ:
+         case LLM_ARCH_MPT:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index e86e5e5..c6b233f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -804,6 +804,14 @@ struct llama_rope_params {
+     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+ };
+ 
++struct llama_littlebit_branch {
++    ggml_tensor * v;
++    ggml_tensor * u;
++    ggml_tensor * input_scale;
++    ggml_tensor * middle_scale;
++    ggml_tensor * output_scale;
++};
++
+ struct llama_model {
+     llm_type type = LLM_TYPE_UNKNOWN;
+     llm_arch arch = LLM_ARCH_UNKNOWN;
+@@ -818,6 +826,10 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    // A logical projection has shape and a canonical LoRA name, but owns no dense data.
++    std::unordered_map<const ggml_tensor *, std::vector<llama_littlebit_branch>> littlebit;
++
++
+     // see llama_model_set_attn_rot
+     bool attn_rot = true;
+ 
+@@ -831,6 +843,7 @@ struct llama_model {
+     struct ggml_tensor * tok_embd   = nullptr;
+     struct ggml_tensor * type_embd  = nullptr;
+     struct ggml_tensor * pos_embd   = nullptr;
++    struct ggml_tensor * tok_embd_projection = nullptr;
+     struct ggml_tensor * tok_norm   = nullptr;
+     struct ggml_tensor * tok_norm_b = nullptr;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index 822d707..46c532a 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -746,6 +746,23 @@ struct llama_model_plamo3 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_opt : public llama_model_base {
++    using llama_model_base::llama_model_base;
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    bool pre_norm = true;
++    bool final_norm = true;
++    bool norm_affine = true;
++    llm_ffn_op_type activation = LLM_FFN_RELU;
++    ggml_tensor * project_out = nullptr;
++
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params, const llama_model_opt & opt);
++    };
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_gpt2 : public llama_model_base {
+     llama_model_gpt2(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/src/models/opt.cpp b/src/models/opt.cpp
+new file mode 100644
+index 0000000..f52a3a4
+--- /dev/null
++++ b/src/models/opt.cpp
+@@ -0,0 +1,110 @@
++#include "models.h"
++
++void llama_model_opt::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
++    ml.get_key("opt.pre_norm", pre_norm);
++    ml.get_key("opt.final_norm", final_norm);
++    ml.get_key("opt.norm_affine", norm_affine);
++    std::string act;
++    ml.get_key("opt.activation", act);
++    if (act == "relu") {
++        activation = LLM_FFN_RELU;
++    } else if (act == "gelu") {
++        activation = LLM_FFN_GELU_ERF;
++    } else if (act == "gelu_new" || act == "gelu_pytorch_tanh" || act == "gelu_fast") {
++        activation = LLM_FFN_GELU;
++    } else if (act == "silu" || act == "swish") {
++        activation = LLM_FFN_SILU;
++    } else {
++        throw std::runtime_error("unsupported OPT activation " + act);
++    }
++}
++
++void llama_model_opt::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++    const auto dim = hparams.n_embd_out();
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {dim, n_vocab}, 0);
++    pos_embd = create_tensor(tn(LLM_TENSOR_POS_EMBD, "weight"), {n_embd, n_ctx_train}, 0);
++    if (dim != n_embd) {
++        tok_embd_projection = create_tensor(tn(LLM_TENSOR_OPT_PROJ_IN, "weight"), {dim, n_embd}, 0);
++        project_out = create_tensor(tn(LLM_TENSOR_OPT_PROJ_OUT, "weight"), {n_embd, dim}, 0);
++    }
++    if (final_norm && norm_affine) {
++        output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++        output_norm_b = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "bias"), {n_embd}, 0);
++    }
++    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {dim, n_vocab}, TENSOR_NOT_REQUIRED);
++    if (!output) {
++        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {dim, n_vocab}, TENSOR_DUPLICATED);
++    }
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & l = layers[i];
++        if (norm_affine) {
++            l.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++            l.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias", i),   {n_embd}, 0);
++            l.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i),  {n_embd}, 0);
++            l.ffn_norm_b  = create_tensor(tn(LLM_TENSOR_FFN_NORM, "bias", i),    {n_embd}, 0);
++        }
++        create_tensor_qkv(l, i, n_embd, n_embd, n_embd, n_embd, 0);
++        l.wo         = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
++        l.ffn_up     = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i),   {n_embd, n_ff}, 0);
++        l.ffn_down   = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
++        l.wo_b       = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i),   {n_embd}, TENSOR_NOT_REQUIRED);
++        l.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP, "bias", i),     {n_ff},   TENSOR_NOT_REQUIRED);
++        l.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i),   {n_embd}, TENSOR_NOT_REQUIRED);
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_opt::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params, *this);
++}
++
++llama_model_opt::graph::graph(const llm_graph_params & params, const llama_model_opt & opt) : llm_graph_context(params) {
++    const int64_t head_dim = hparams.n_embd_head_k();
++    auto * hidden = build_inp_embd(model.tok_embd);
++    hidden = ggml_add(ctx0, hidden, ggml_get_rows(ctx0, model.pos_embd, build_inp_pos()));
++    auto * attn = build_attn_inp_kv();
++    auto * ids = build_inp_out_ids();
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & l = model.layers[il];
++        res->t_layer_inp[il] = hidden;
++        auto norm_attn = [&](ggml_tensor * x) {
++            return build_norm(x, l.attn_norm, l.attn_norm_b, LLM_NORM, il);
++        };
++        auto norm_ffn = [&](ggml_tensor * x) {
++            return build_norm(x, l.ffn_norm, l.ffn_norm_b, LLM_NORM, il);
++        };
++        auto * x = opt.pre_norm ? norm_attn(hidden) : hidden;
++        auto [q, k, v] = build_qkv(l, x, head_dim, n_head, n_head_kv, il);
++        x = build_attn(attn, l.wo, l.wo_b, l.wo_s, q, k, v, nullptr, nullptr, nullptr,
++                       1.0f / sqrtf(float(head_dim)), il);
++        if (il == n_layer - 1 && ids) {
++            x = ggml_get_rows(ctx0, x, ids);
++            hidden = ggml_get_rows(ctx0, hidden, ids);
++        }
++        hidden = ggml_add(ctx0, hidden, x);
++        if (!opt.pre_norm) {
++            hidden = norm_attn(hidden);
++        }
++        x = opt.pre_norm ? norm_ffn(hidden) : hidden;
++        x = build_ffn(x, l.ffn_up, l.ffn_up_b, nullptr, nullptr, nullptr, nullptr,
++                      l.ffn_down, l.ffn_down_b, nullptr, nullptr, opt.activation, LLM_FFN_SEQ, il);
++        hidden = ggml_add(ctx0, hidden, x);
++        if (!opt.pre_norm) {
++            hidden = norm_ffn(hidden);
++        }
++        hidden = build_cvec(hidden, il);
++        cb(hidden, "l_out", il);
++    }
++    if (opt.final_norm) {
++        hidden = build_norm(hidden, model.output_norm, model.output_norm_b, LLM_NORM, -1);
++    }
++    if (opt.project_out) {
++        hidden = build_lora_mm(opt.project_out, hidden);
++    }
++    res->t_embd = hidden;
++    res->t_logits = build_lora_mm(model.output, hidden);
++    cb(res->t_logits, "result_output", -1);
++}

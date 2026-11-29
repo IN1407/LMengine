@@ -1,0 +1,9 @@
+numpy==2.5.5
+safetensors==0.8.0
+torch==2.15.0
+transformers==5.23.0
+sentencepiece==0.2.3
+protobuf==7.36.2
+huggingface-hub==2.4.0
+requests==2.34.2
+./llama.cpp/gguf-py

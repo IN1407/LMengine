@@ -1,0 +1,31 @@
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index fabf0a0..5635b28 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -16,6 +16,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <clocale>
++#include <cstdio>
++#include <cstdlib>
+ #include <exception>
+ #include <mutex>
+ #include <signal.h>
+@@ -704,6 +706,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
+         return 1;
+     }
+ 
++    if (std::getenv("LITTLEBIT_REPORT_MEMORY")) {
++        if (const auto * ctx = ctx_server.get_llama_context()) {
++            size_t model_bytes = 0;
++            for (const auto & row : common_memory_breakdown_rows(ctx)) {
++                model_bytes += row.model;
++            }
++            std::fprintf(stderr, "littlebit_model_bytes=%zu\n", model_bytes);
++            std::fflush(stderr);
++        }
++    }
++
+     routes.update_meta(ctx_server);
+     ctx_http.is_ready.store(true);
+ 

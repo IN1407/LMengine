@@ -1,0 +1,4 @@
+numpy>=1.26
+safetensors>=0.5
+mlx==0.32.4
+mlx-lm==0.32.2

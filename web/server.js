@@ -1,0 +1,90 @@
+(() => {
+  const $ = id => document.getElementById(`server-${id}`);
+  const dialog = $('dialog'), port = $('port'), model = $('model'), ssd = $('ssd'), budget = $('budget');
+  let status = null, timer = null, busy = new Set(), requestSeq = 0, lastApplied = 0, errorSource = '', selectOnRefresh = false;
+  async function api(path, data) {
+    const response = await fetch(path, data === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    let body; try { body = await response.json(); } catch { body = {}; }
+    if (!response.ok) throw new Error(body.error?.message || `Request failed (${response.status})`);
+    return body;
+  }
+  function bytes(n) {
+    if (n == null || !Number.isFinite(Number(n)) || Number(n) < 0) return '—';
+    let value = Number(n), i = 0; const units = ['B','KiB','MiB','GiB','TiB'];
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+    return `${value.toFixed(i ? 1 : 0)} ${units[i]}`;
+  }
+  function example() {
+    const url = status?.base_url || `http://127.0.0.1:${port.value || '1234'}/v1`;
+    const id = status?.model_id || model.value || 'MODEL_ID';
+    const json = JSON.stringify({model:id,messages:[{role:'user',content:'Hello!'}]}).replace(/'/g, "'\\''");
+    return `curl ${url}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '${json}'`;
+  }
+  function render() {
+    if (!status) return;
+    const running = !!status.running, loading = status.model_status === 'loading';
+    const changing = busy.has('start') || busy.has('stop') || busy.has('unload');
+    $('state').textContent = running ? 'Running' : 'Stopped';
+    $('state').classList.toggle('active', running);
+    $('model-state').textContent = ({unloaded:'Unloaded',loading:'Loading',ready:'Ready',error:'Error'})[status.model_status] || 'Unknown';
+    $('model-state').classList.toggle('active', status.model_status === 'ready');
+    if (document.activeElement !== port && !port.dataset.edited) port.value = status.port || 1234;
+    const current = model.value, models = Array.isArray(status.models) ? status.models : [];
+    const signature = JSON.stringify(models.map(m => [m.id,m.name,m.backend,m.ssd]));
+    if (model.dataset.signature !== signature) {
+      model.dataset.signature = signature;
+      const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = models.length ? 'Choose a model' : 'No installed models';
+      const options = models.map(m => { const option = document.createElement('option'); option.value = m.id; option.textContent = `${m.name || m.id}${m.backend ? ` · ${m.backend}` : ''}`; return option; });
+      model.replaceChildren(placeholder, ...options);
+      model.value = models.some(m => m.id === current) ? current : (status.model_id || '');
+    }
+    const selected = models.find(m => m.id === model.value);
+    $('ssd-options').hidden = !(status.ssd_available && selected?.ssd?.eligibleMoE);
+    $('budget-label').hidden = !ssd.checked;
+    budget.disabled = !ssd.checked || changing;
+    ssd.disabled = changing; model.disabled = changing;
+    $('url').textContent = status.base_url || 'Start the server to get a URL';
+    $('model-id').textContent = status.model_id || 'No model loaded';
+    $('weights').textContent = bytes(status.model_bytes); $('memory').textContent = bytes(status.rss_bytes);
+    $('example').textContent = example();
+    $('start').disabled = running || changing;
+    $('stop').disabled = !running || changing;
+    port.disabled = running || changing;
+    $('load').disabled = !running || !model.value || loading || busy.has('load') || changing;
+    $('unload').disabled = !running || (status.model_status === 'unloaded' && !busy.has('load')) || changing;
+    $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !status.model_id;
+    if (status.error && errorSource !== 'action') showError(status.error, 'status');
+    else if (!status.error && errorSource === 'status') showError('');
+  }
+  function showError(message, source = '') { errorSource = message ? source : ''; $('error').textContent = message; $('error').hidden = !message; }
+  async function refresh() {
+    const seq = ++requestSeq;
+    try { const result = await api('/api/server'); if (seq >= lastApplied) { lastApplied = seq; status = result; render(); if (selectOnRefresh) { selectOnRefresh = false; if (status.model_id) { model.value = status.model_id; render(); } } } }
+    catch (error) { if (seq >= lastApplied && errorSource !== 'action') showError(error.message, 'status'); }
+  }
+  async function action(name, data) {
+    if (busy.has(name) || busy.has('start') || busy.has('stop') || busy.has('unload')) return;
+    busy.add(name); showError(''); render();
+    const seq = ++requestSeq;
+    try { const result = await api(`/api/server/${name}`, data); if (name === 'start') { delete port.dataset.edited; port.value = result.port || port.value; } if (seq >= lastApplied) { lastApplied = seq; status = result; } }
+    catch (error) { showError(error.message, 'action'); }
+    finally { busy.delete(name); render(); refresh(); }
+  }
+  async function copy(value, button) {
+    try { await navigator.clipboard.writeText(value); const old = button.textContent; button.textContent = 'Copied'; setTimeout(() => { button.textContent = old; }, 1500); }
+    catch { showError('Could not copy to the clipboard. Select and copy the text instead.'); }
+  }
+  $('open').addEventListener('click', () => { dialog.showModal(); selectOnRefresh = true; refresh(); timer = setInterval(refresh, 2000); });
+  $('close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => { clearInterval(timer); timer = null; });
+  port.addEventListener('input', () => { port.dataset.edited = '1'; if (status) render(); });
+  model.addEventListener('change', render);
+  ssd.addEventListener('change', render);
+  $('start').addEventListener('click', () => { if (!port.reportValidity()) return; action('start', {port:Number(port.value)}); });
+  $('stop').addEventListener('click', () => action('stop', {}));
+  $('load').addEventListener('click', () => { if (!$('ssd-options').hidden && ssd.checked && budget.value && !budget.reportValidity()) return; action('load', {model:model.value, use_ssd:!$('ssd-options').hidden && ssd.checked, ram_budget_gb:!$('ssd-options').hidden && ssd.checked && budget.value ? Number(budget.value) : null}); });
+  $('unload').addEventListener('click', () => action('unload', {}));
+  $('copy-url').addEventListener('click', () => copy(status?.base_url || '', $('copy-url')));
+  $('copy-model').addEventListener('click', () => copy(status?.model_id || '', $('copy-model')));
+  $('copy-example').addEventListener('click', () => copy(example(), $('copy-example')));
+})();
