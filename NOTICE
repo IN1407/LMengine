@@ -1,0 +1,17 @@
+LMengine
+Copyright 2026 IN1407 and LMengine contributors
+
+Original LMengine contributions are licensed under the Apache License,
+Version 2.0. See LICENSE.
+
+Third-party code, adaptations, dependencies, and model weights retain their
+respective licenses and copyright notices. The Apache-2.0 license for original
+contributions does not replace those licenses or grant rights to model weights.
+See THIRD_PARTY_NOTICES.md and docs/licenses/ for credits and license texts.
+
+In particular, SamsungLabs/LittleBit is CC BY-NC 4.0. The optional source
+checkout and any material derived from it remain subject to that license.
+Removing model weights does not remove the source's noncommercial conditions.
+
+LMengine is an independent project and is not an official release of Samsung,
+ggml, Apple, Hugging Face, Microsoft, ByteDance, Together AI, or WiCi AI.

@@ -8,7 +8,7 @@ InferSSD streams routed MoE expert weights from SSD. The pinned profiles cover `
 
 Restart the web command after adding a compatible GGUF. Select that model, enable **SSD offload** in the sidebar, optionally enter a **RAM budget** in GiB, and send a message. Settings persist with the conversation. The model reloads on the next reply when its mode/budget changes. With offload disabled it uses the normal native engine.
 
-The toggle is disabled for incompatible models or when the matching InferSSD build is unavailable. The provided SmolLM2 and LittleBit-Qwen3 models are ineligible; adding the toggle does not make their dense weights sparse MoE experts. SSD offload makes larger supported MoE models possible, with lower throughput when expert reads miss the cache. Dense/shared weights, KV state and runtime buffers still need memory. A budget that cannot fit the required resident state is rejected by InferSSD.
+The toggle is disabled for incompatible models or when the matching InferSSD build is unavailable. Dense models such as SmolLM2 and LittleBit-Qwen3 are ineligible; no models are provided with this repository. Adding the toggle does not make dense weights sparse MoE experts. SSD offload makes larger supported MoE models possible, with lower throughput when expert reads miss the cache. Dense/shared weights, KV state and runtime buffers still need memory. A budget that cannot fit the required resident state is rejected by InferSSD.
 
 The sidebar measures resident RAM across the launcher's descendant processes, including the native inference process. Unknown allocated-weight memory remains a dash; total GGUF file size is not reported as occupied RAM. SSD replies have an SSD label in their message header.
 
