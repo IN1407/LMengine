@@ -119,6 +119,17 @@ def discover(directory, native_backend):
                 model_type = "based"
         except (OSError, ValueError):
             continue
+        coconut = path / "coconut_config.json"
+        if model_type == "gemma4" and coconut.is_file() and (path / "coconut_gemma.py").is_file() and (path / "model.safetensors").is_file():
+            try:
+                settings = json.loads(coconut.read_text())
+            except (OSError, ValueError):
+                settings = {}
+            if settings.get("latent_steps") == 1 and settings.get("requires_custom_inference") is True:
+                ident = "coconut/" + path.relative_to(directory).as_posix()
+                device = "mps" if platform.system() == "Darwin" and platform.machine() == "arm64" else "cuda" if native_backend == "cuda" else "cpu"
+                library[ident] = Model(ident, checkpoint_name(path, directory), "coconut-" + device, path)
+            continue
         if model_type in {"recurrent_gemma", "zamba2", "xlstm", "blt", "ttt", "based", "retnet",
                           "hgrn2", "yoco", "stripedhyena", "megalodon", "ouro"} and any(
                 (path / fn).is_file() for fn in ("model.safetensors", "model.safetensors.index.json",
@@ -179,6 +190,9 @@ class Worker:
         elif model.backend.startswith("torch-"):
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("torch-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
+        elif model.backend.startswith("coconut-"):
+            command = [sys.executable, "-m", "littlebit_runtime.coconut_server", "--model", str(model.path),
+                       "--device", model.backend.removeprefix("coconut-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
         else:
             from .cli import native_binary
             binary = native_binary(model.backend, "llama-server", root=ROOT)
@@ -200,7 +214,7 @@ class Worker:
                     self.model_bytes = int(reported[1])
 
     def ready(self, cancelled=None):
-        deadline = time.monotonic() + (900 if self.use_ssd else 180)
+        deadline = time.monotonic() + (900 if self.use_ssd or self.model.backend.startswith("coconut-") else 180)
         while time.monotonic() < deadline:
             if cancelled is not None and cancelled():
                 raise ValueError("Request cancelled while loading the model")

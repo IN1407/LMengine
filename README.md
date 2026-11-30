@@ -165,6 +165,13 @@ Downloading a checkpoint does not add support for an unsupported architecture.
 GGUF, MLX, LittleBit, and research checkpoints use different loaders. Research
 PyTorch adapters are not native GGUF or MLX ports.
 
+A local Gemma 4 checkpoint with `coconut_config.json` declaring one latent step,
+`coconut_gemma.py`, and merged `model.safetensors` is discovered as a Coconut
+model. The worker uses that checkpoint's feedback code and JSON assistant-message
+protocol. It runs on Apple MPS, CUDA, or CPU; it does not use the GGUF or MLX
+loader. A large BF16/F16 checkpoint can require substantial memory, and the
+current generation loop recomputes the full prefix for every token.
+
 ## Local API server
 
 Open **Local server**, choose an available port (default `1234`), press

@@ -50,6 +50,24 @@ class WebTest(unittest.TestCase):
         self.assertEqual(list(library), ["mlx/hf/managed-model"])
         self.assertEqual(next(iter(library.values())).name, "mlx-community/example · 4bit")
 
+    def test_one_slot_coconut_checkpoint_uses_its_custom_worker(self):
+        path = self.directory / "MCPilot"
+        path.mkdir()
+        (path / "config.json").write_text('{"model_type":"gemma4"}')
+        (path / "coconut_config.json").write_text('{"latent_steps":1,"requires_custom_inference":true}')
+        (path / "coconut_gemma.py").touch()
+        (path / "model.safetensors").touch()
+        with patch.object(web.platform, "system", return_value="Darwin"), \
+             patch.object(web.platform, "machine", return_value="arm64"):
+            model = web.discover(self.directory, "metal")["coconut/MCPilot"]
+        self.assertEqual(model.backend, "coconut-mps")
+        with patch.object(web.subprocess, "Popen") as popen:
+            popen.return_value.stdout = io.StringIO("")
+            web.Worker(model, 4096)
+        command = popen.call_args.args[0]
+        self.assertIn("littlebit_runtime.coconut_server", command)
+        self.assertEqual(command[command.index("--device") + 1], "mps")
+
     def test_worker_explicitly_selects_gpu_layers(self):
         for backend, layers in (("cpu", "0"), ("metal", "auto"), ("cuda", "auto")):
             binary = self.directory / "build" / backend / "bin" / "llama-server"
