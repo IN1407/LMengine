@@ -161,6 +161,17 @@ Downloads are stored beneath `models/hf/`; unfinished files remain hidden in
 gated repositories require an existing local Hugging Face login and approved
 access. Review the checkpoint's license before downloading or using it.
 
+LMengine rescans the models folder every five seconds while the app is open.
+Ordinary local dense text checkpoints use the installed Transformers causal-LM
+registry, so supported architectures do not require individual discovery entries.
+This fallback supports CPU, Apple MPS, and CUDA. Existing GGUF, MLX, research,
+and Coconut routes retain their dedicated loaders. Transformers fallback uses
+local files and built-in classes; custom code and specialized quantization
+formats require their own adapters. Unknown architectures, invalid configurations,
+missing weights, and incomplete shards appear as unavailable with a reason in
+both model pickers. Compatibility detection does not guarantee that every model
+variant or GPU operator has been validated.
+
 Downloading a checkpoint does not add support for an unsupported architecture.
 GGUF, MLX, LittleBit, and research checkpoints use different loaders. Research
 PyTorch adapters are not native GGUF or MLX ports.

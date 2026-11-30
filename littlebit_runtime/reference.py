@@ -18,7 +18,10 @@ def load(path, device="cpu", *, architecture=None, trust_pickle=False, trust_rem
     kind = architecture or config.get("model_type")
     if architecture is None and "based.models." in json.dumps(config.get("mixer", {})):
         kind = "based"
-    if kind in {"recurrent_gemma", "zamba2", "xlstm", "blt"}:
+    if kind == "transformers":
+        from . import transformers_backend as backend
+        model, config = backend.load_model(path, device=device)
+    elif kind in {"recurrent_gemma", "zamba2", "xlstm", "blt"}:
         from . import research_models as backend
         model, config = backend.load_model(path, device=device)
     elif kind == "ouro":
@@ -212,7 +215,7 @@ class ReferenceHandler(BaseHTTPRequestHandler):
 def main(argv, *, serve=False):
     parser = argparse.ArgumentParser(prog="LMengine reference-" + ("server" if serve else "run"), description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "cuda", "mps"), default="cpu")
     parser.add_argument("--architecture")
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--trust-pickle", action="store_true")

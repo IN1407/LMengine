@@ -41,9 +41,12 @@ class Model:
     backend: str
     path: Path
     ssd: dict | None = None
+    available: bool = True
+    reason: str | None = None
 
     def describe(self):
-        return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": self.ssd}
+        return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": self.ssd,
+                "available": self.available, "reason": self.reason}
 
 
 def hub_manifest(path, directory):
@@ -76,7 +79,13 @@ def discover(directory, native_backend):
         if any(part.startswith(".") for part in path.relative_to(directory).parts):
             continue
         shard = re.search(r"-(\d{5})-of-\d{5}\.gguf$", path.name)
-        if (not path.is_file() or (shard and shard[1] != "00001") or
+        if shard and shard[1] != "00001":
+            stem = path.name[:shard.start()]
+            suffix = shard.group(0).split("-of-", 1)[1]
+            siblings = sorted(path.parent.glob(f"{stem}-?????-of-{suffix}"))
+            if siblings and path != siblings[0]:
+                continue
+        if (not path.is_file() or
                 "mmproj" in path.name.lower() or path.name.lower().startswith("mtp-")):
             continue
         ident = "gguf/" + path.relative_to(directory).as_posix()
@@ -96,6 +105,8 @@ def discover(directory, native_backend):
             # Legacy exports can omit littlebit_config.json while recording quant_mod in config.json.
             try:
                 data = json.loads(config.read_text())
+                if not isinstance(data, dict):
+                    continue
                 is_littlebit = (path / "littlebit_config.json").is_file() or data.get("quant_mod") == "LittleBitLinear"
                 quant = data.get("quantization")
                 is_mlx = hub_manifest(path, directory).get("format") == "mlx" or (
@@ -114,7 +125,11 @@ def discover(directory, native_backend):
             continue
         try:
             data = json.loads(config.read_text())
+            if not isinstance(data, dict):
+                continue
             model_type = data.get("model_type")
+            if not isinstance(model_type, str):
+                continue
             if "based.models." in json.dumps(data.get("mixer", {})):
                 model_type = "based"
         except (OSError, ValueError):
@@ -125,7 +140,7 @@ def discover(directory, native_backend):
                 settings = json.loads(coconut.read_text())
             except (OSError, ValueError):
                 settings = {}
-            if settings.get("latent_steps") == 1 and settings.get("requires_custom_inference") is True:
+            if isinstance(settings, dict) and settings.get("latent_steps") == 1 and settings.get("requires_custom_inference") is True:
                 ident = "coconut/" + path.relative_to(directory).as_posix()
                 device = "mps" if platform.system() == "Darwin" and platform.machine() == "arm64" else "cuda" if native_backend == "cuda" else "cpu"
                 library[ident] = Model(ident, checkpoint_name(path, directory), "coconut-" + device, path)
@@ -137,6 +152,65 @@ def discover(directory, native_backend):
             ident = "reference/" + path.relative_to(directory).as_posix()
             backend = "torch-cuda" if native_backend == "cuda" else "torch-cpu"
             library[ident] = Model(ident, checkpoint_name(path, directory), backend, path)
+    # Include ordinary HF checkpoints and report artifacts that cannot be loaded.
+    from .model_discovery import complete_weights, checkpoint_reason, causal_model_types
+    represented = {model.path for model in library.values()}
+    apple = platform.system() == "Darwin" and platform.machine() == "arm64"
+    for config in sorted(directory.rglob("config.json")):
+        path = config.parent
+        if any(part.startswith(".") for part in path.relative_to(directory).parts):
+            continue
+        reason = None
+        try:
+            data = json.loads(config.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+        except (OSError, ValueError) as error:
+            data, reason = {}, f"Invalid config.json: {error}"
+        reason = reason or complete_weights(path, allow_unindexed="mlx/" + path.relative_to(directory).as_posix() in library)
+        custom = (path / "coconut_config.json").is_file()
+        littlebit = (path / "littlebit_config.json").is_file() or data.get("quant_mod") == "LittleBitLinear"
+        quant = data.get("quantization")
+        mlx = hub_manifest(path, directory).get("format") == "mlx" or (
+            isinstance(quant, dict) and "bits" in quant and "group_size" in quant)
+        if path in represented:
+            if reason:
+                for ident, model in list(library.items()):
+                    if model.path == path:
+                        library[ident] = Model(model.id, model.name, model.backend, path, model.ssd, False, reason)
+            continue
+        if custom:
+            reason = reason or "This custom Coconut checkpoint needs a compatible feedback adapter and coconut_gemma.py."
+        elif mlx or littlebit:
+            reason = reason or "This checkpoint requires the Apple Silicon MLX backend. Install MLX or use a compatible GGUF export."
+        else:
+            reason = reason or checkpoint_reason(data, causal_model_types())
+            if not reason and not any((path / name).is_file() for name in (
+                    "model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json")):
+                reason = "Transformers needs standard HF weights or a shard index. Export this checkpoint to safetensors or GGUF."
+        ident = "transformers/" + path.relative_to(directory).as_posix()
+        device = "cuda" if native_backend == "cuda" else "mps" if apple and native_backend == "metal" else "cpu"
+        library[ident] = Model(ident, checkpoint_name(path, directory), "hf-" + device, path,
+                               available=reason is None, reason=reason)
+    for ident, model in list(library.items()):
+        if model.id.startswith("gguf/"):
+            match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", model.path.name)
+            if match:
+                total = int(match[2])
+                stem = model.path.name[:match.start()]
+                reason = None if 0 < total <= 99999 and all(
+                    model.path.with_name(f"{stem}-{i:05d}-of-{total:05d}.gguf").is_file()
+                    for i in range(1, total + 1)) else "GGUF shard set is incomplete. Copy or download all shards."
+                if reason:
+                    library[ident] = Model(model.id, model.name, model.backend, model.path, model.ssd, False, reason)
+    represented = {model.path for model in library.values()}
+    for weights in sorted(directory.rglob("model.safetensors")):
+        path = weights.parent
+        if path not in represented and not (path / "config.json").exists() and not any(
+                part.startswith(".") for part in path.relative_to(directory).parts):
+            ident = "transformers/" + path.relative_to(directory).as_posix()
+            library[ident] = Model(ident, checkpoint_name(path, directory), "unavailable", path,
+                                   available=False, reason="Missing config.json. Copy the model configuration and tokenizer files alongside the weights.")
     return library
 
 
@@ -190,6 +264,10 @@ class Worker:
         elif model.backend.startswith("torch-"):
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("torch-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
+        elif model.backend.startswith("hf-"):
+            command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
+                       "--architecture", "transformers", "--device", model.backend.removeprefix("hf-"),
+                       "--alias", model.id, "--ctx-size", str(ctx), *addr]
         elif model.backend.startswith("coconut-"):
             command = [sys.executable, "-m", "littlebit_runtime.coconut_server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("coconut-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
@@ -261,6 +339,8 @@ class Engine:
         self.hub = None
         self._hub_lock = threading.Lock()
         self._library_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
+        self._last_scan = time.monotonic()
         self.local_api = None
         self._api_lock = threading.Lock()
 
@@ -282,6 +362,15 @@ class Engine:
                 self.hub = HubService(self.directory, on_complete=self.refresh_library)
             return self.hub
 
+    def refresh_if_due(self):
+        if time.monotonic() - self._last_scan < 5 or not self._scan_lock.acquire(blocking=False):
+            return
+        try:
+            self.refresh_library()
+            self._last_scan = time.monotonic()
+        finally:
+            self._scan_lock.release()
+
     def refresh_library(self, *_):
         if self.closing.is_set():
             return
@@ -291,6 +380,8 @@ class Engine:
                 self.library = fresh
 
     def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None):
+        if not model.available:
+            raise ValueError(model.reason or "This checkpoint is unavailable")
         if self.closing.is_set():
             raise ValueError("The local chat server is stopping")
         if cancelled is not None and cancelled():
@@ -328,6 +419,7 @@ class Engine:
             self.stop()  # Catch a worker launched during the first stop.
 
     def status(self):
+        self.refresh_if_due()
         worker = self.worker
         alive = worker is not None and worker.process.poll() is None
         state = worker.state if alive else ("error" if worker else "idle")
@@ -515,6 +607,8 @@ class Handler(BaseHTTPRequestHandler):
             model = engine.library.get(body.get("model"))
             if model is None:
                 raise ValueError("Select an available local model")
+            if not model.available:
+                raise ValueError(model.reason or "This checkpoint is unavailable")
             use_ssd = body.get("use_ssd", False)
             if type(use_ssd) is not bool:
                 raise ValueError("use_ssd must be a boolean")

@@ -68,14 +68,16 @@ function modelOptions() {
     select.add(new Option(inventory.status === "connecting" ? "Loading models…" : "No models available", ""));
   } else {
     for (const m of inventory.models) {
-      select.add(new Option(modelName(m.id), m.id));
+      const option = new Option(modelName(m.id) + (m.available === false ? " · Unavailable" : ""), m.id);
+      option.title = m.reason || "";
+      select.add(option);
     }
     const chat = current();
     if (chat.model && !inventory.models.some(m => m.id === chat.model)) {
       select.add(new Option(modelName(chat.model) + " (unavailable)", chat.model));
     }
     if (!chat.model) {
-      chat.model = inventory.active || inventory.models[0].id;
+      chat.model = inventory.active || inventory.models.find(m => m.available !== false)?.id || inventory.models[0].id;
       save();
     }
     select.value = chat.model;
@@ -282,7 +284,10 @@ function updateControls() {
   $("send").classList.toggle("is-stop", Boolean(stop));
   $("send").setAttribute("aria-label", stop ? "Stop generation" : "Send message");
   $("send").disabled = !stop && (Boolean(running) || !$("prompt").value.trim() ||
-    !inventory.models.some(m => m.id === current().model) || inventory.unreachable);
+    !inventory.models.some(m => m.id === current().model && m.available !== false) || inventory.unreachable);
+  const selected = inventory.models.find(m => m.id === current().model);
+  $("model-compatibility").textContent = selected?.reason || "";
+  $("model-compatibility").hidden = !selected?.reason;
 }
 function fitPrompt() {
   const input = $("prompt"); input.style.height = "auto"; input.style.height = Math.min(148,input.scrollHeight) + "px";

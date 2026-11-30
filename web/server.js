@@ -30,11 +30,11 @@
     $('model-state').classList.toggle('active', status.model_status === 'ready');
     if (document.activeElement !== port && !port.dataset.edited) port.value = status.port || 1234;
     const current = model.value, models = Array.isArray(status.models) ? status.models : [];
-    const signature = JSON.stringify(models.map(m => [m.id,m.name,m.backend,m.ssd]));
+    const signature = JSON.stringify(models.map(m => [m.id,m.name,m.backend,m.ssd,m.available,m.reason]));
     if (model.dataset.signature !== signature) {
       model.dataset.signature = signature;
       const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = models.length ? 'Choose a model' : 'No installed models';
-      const options = models.map(m => { const option = document.createElement('option'); option.value = m.id; option.textContent = `${m.name || m.id}${m.backend ? ` · ${m.backend}` : ''}`; return option; });
+      const options = models.map(m => { const option = document.createElement('option'); option.value = m.id; option.title = m.reason || ''; option.textContent = `${m.name || m.id}${m.backend ? ` · ${m.backend}` : ''}${m.available === false ? ' · Unavailable' : ''}`; return option; });
       model.replaceChildren(placeholder, ...options);
       model.value = models.some(m => m.id === current) ? current : (status.model_id || '');
     }
@@ -50,7 +50,8 @@
     $('start').disabled = running || changing;
     $('stop').disabled = !running || changing;
     port.disabled = running || changing;
-    $('load').disabled = !running || !model.value || loading || busy.has('load') || changing;
+    $('compatibility').textContent = selected?.reason || ''; $('compatibility').hidden = !selected?.reason;
+    $('load').disabled = selected?.available === false || !running || !model.value || loading || busy.has('load') || changing;
     $('unload').disabled = !running || (status.model_status === 'unloaded' && !busy.has('load')) || changing;
     $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !status.model_id;
     if (status.error && errorSource !== 'action') showError(status.error, 'status');

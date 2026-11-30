@@ -100,6 +100,7 @@ class LocalServer:
             return None
 
     def status(self):
+        self.owner.refresh_if_due()
         with self._state:
             runtime = self.engine
             running = self.server is not None
@@ -151,6 +152,8 @@ class LocalServer:
         if not isinstance(model_id, str) or model_id not in self.owner.library:
             raise ServerError("Select an available local model")
         model = self.owner.library[model_id]
+        if not model.available:
+            raise ServerError(model.reason or "This checkpoint is unavailable")
         if type(use_ssd) is not bool:
             raise ServerError("SSD offload must be a boolean")
         if use_ssd and not (model.ssd or {}).get("eligibleMoE"):
