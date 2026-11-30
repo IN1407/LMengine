@@ -180,7 +180,8 @@ class Worker:
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("torch-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
         else:
-            binary = ROOT / "build" / model.backend / "bin" / "llama-server"
+            from .cli import native_binary
+            binary = native_binary(model.backend, "llama-server", root=ROOT)
             if not binary.is_file():
                 raise ValueError(f"Build the {model.backend} backend with bin/lmengine build --backend {model.backend}")
             command = [str(binary), "-m", str(model.path), "--alias", model.id, "-c", str(ctx),
@@ -597,6 +598,8 @@ def main(argv):
         def terminate(signum, frame):
             raise KeyboardInterrupt
         signal.signal(signal.SIGTERM, terminate)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, terminate)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

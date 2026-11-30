@@ -76,9 +76,18 @@ def reference_setup():
 def native_default():
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         return "metal"
-    if (ROOT / "build/cuda/bin/llama-cli").is_file() or shutil.which("nvcc"):
+    if native_binary("cuda", "llama-cli").is_file() or shutil.which("nvcc"):
         return "cuda"
     return "cpu"
+
+
+def native_binary(backend, name, root=None):
+    root = ROOT if root is None else Path(root)
+    filename = name + (".exe" if platform.system() == "Windows" else "")
+    directory = root / "build" / backend
+    candidates = [directory / "bin" / filename, directory / "bin/Release" / filename,
+                  directory / "Release/bin" / filename]
+    return next((path for path in candidates if path.is_file()), candidates[0])
 
 
 def build(argv):
@@ -125,7 +134,7 @@ def native(command, argv):
             rest.extend(["--gpu-layers", "0" if args.backend == "cpu" else "99"])
     else:
         tool = "llama-" + ALIASES[command]
-    binary = ROOT / "build" / args.backend / "bin" / tool
+    binary = native_binary(args.backend, tool)
     if not binary.is_file():
         raise ValueError(f"{binary} is missing. Run bin/lmengine build --backend {args.backend}.")
     os.execv(binary, [str(binary), *rest])

@@ -25,21 +25,39 @@ components retain their own licenses, including Samsung LittleBit's
 
 ## Requirements
 
-- macOS or Linux, Git, Python 3.13, a C/C++ build toolchain, CMake, and Ninja.
+- macOS, Linux, or Windows 10/11, Git, Python 3.13, a C/C++ build toolchain, CMake, and Ninja.
 - [uv](https://docs.astral.sh/uv/) for the installation commands below.
 - Apple Silicon and Metal for MLX; NVIDIA hardware and a CUDA toolkit for CUDA builds.
 - OpenSSL development headers/libraries for HTTPS support in the native tools.
 
 CUDA is implemented through GGML's CUDA backend but has not been compiled or
 tested on NVIDIA hardware in this project. CPU, Metal, and MLX paths have been
-tested on an Apple M3 Pro. The shell launcher targets macOS and Linux.
+tested on an Apple M3 Pro. Windows requires Visual Studio Build Tools with
+**Desktop development with C++** (including the Windows SDK). Windows launchers
+and executable discovery are covered by automated tests on macOS; a real
+Windows build and Linux desktop click test still require those operating systems.
 
 ## Install and launch
 
 ### Desktop setup
 
-After cloning or extracting the repository, macOS users can double-click
-**setup.command**. On macOS or Linux, you can also run:
+After cloning or extracting the repository, choose the setup entry for your OS:
+
+| OS | Setup | Desktop launcher created |
+| --- | --- | --- |
+| macOS | Double-click `setup.command` | `LMengine.command` |
+| Windows | Double-click `setup.cmd` | `LMengine.cmd` |
+| Linux | Run `./setup.sh` in a terminal | `LMengine.desktop` and a companion `LMengine.sh` |
+
+On Linux, double-click **LMengine.desktop** after setup. Your desktop environment
+may ask you to select **Allow Launching** or **Trust and Launch** for the new
+shortcut. The launcher opens a terminal and then your default browser; it does
+not depend on the file manager's setting for executing shell scripts. Keep the
+companion `LMengine.sh` next to the desktop entry. Setup uses the configured XDG
+Desktop location. Windows uses the system Desktop location, including redirected
+or OneDrive Desktops.
+
+On macOS or Linux, you can also run:
 
 ```sh
 ./setup.sh
@@ -47,8 +65,8 @@ After cloning or extracting the repository, macOS users can double-click
 
 Git, uv, and a C/C++ toolchain must already be installed. Setup creates the
 Python environment, installs dependencies, fetches pinned source, builds the
-native backend, and creates **LMengine.command** on your Desktop on macOS
-(`LMengine.sh` on Linux). Apple Silicon uses Metal and installs MLX support;
+native backend, and creates the Desktop launcher for your OS.
+Apple Silicon uses Metal and installs MLX support;
 other machines select CUDA when `nvcc` is available, otherwise CPU. Setup does
 not download models. Dependency installation and compilation need network
 access and can take several minutes.
@@ -67,6 +85,23 @@ For an existing installation, create or repair just the Desktop launcher with:
 ./setup.sh --launcher-only --desktop-dir /path/to/Desktop
 ./bin/lmengine-desktop --port 8085
 ```
+
+On Windows, the equivalent options are:
+
+```bat
+setup.cmd --launcher-only
+setup.cmd --backend cpu
+setup.cmd --backend cuda
+setup.cmd --launcher-only --desktop-dir "D:\Desktop"
+bin\lmengine.cmd web --port 8085
+```
+
+Windows setup detects an installed Visual Studio C++ toolchain with `vswhere`
+when launched from Explorer. If detection fails, run `setup.cmd` from the
+**x64 Native Tools Command Prompt for Visual Studio**. CUDA also requires an
+installed, compatible NVIDIA CUDA toolkit. Setup does not change PowerShell
+execution policy. Windows uses `.venv\Scripts\python.exe` and native `.exe`
+builds; MLX remains Apple-only.
 
 The Desktop launcher points to this checkout. If you move the folder, rerun
 setup from its new location. Existing unrelated Desktop files are preserved;
@@ -215,7 +250,7 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest tests -q
 ```
 
-The latest full local run passed **119 tests and 24 subtests**. Tests cover
+The latest full local run passed **126 tests and 24 subtests**. Tests cover
 checkpoint handling, native/MLX comparisons, research adapters, downloads,
 chat serving, and local API lifecycle. Some tests require the corresponding
 source checkouts, builds, optional dependencies, and Apple GPU. Model-specific

@@ -47,6 +47,47 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('--backend cpu "$@"', path.read_text())
         self.assertEqual(desktop.install_launcher(self.destination, backend="cpu"), path)
 
+    def test_linux_desktop_entry_uses_terminal_and_quoted_companion(self):
+        with patch.object(desktop.sys, "platform", "linux"):
+            path = desktop.install_launcher(self.destination, backend="cpu")
+            self.assertEqual(path.suffix, ".desktop")
+            self.assertEqual(desktop.install_launcher(self.destination, backend="cpu"), path)
+        content = path.read_text()
+        self.assertIn("Terminal=true", content)
+        self.assertIn('Exec=/bin/sh "', content)
+        shell = path.with_suffix(".sh")
+        self.assertTrue(shell.is_file())
+        result = subprocess.run(["/bin/sh", str(shell)], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "opened:--backend")
+
+    def test_linux_exec_escapes_field_codes_and_special_characters(self):
+        value = desktop._desktop_argument('/tmp/space $file`100%".sh')
+        self.assertIn("100%%", value)
+        self.assertIn("\\\\$", value)
+        self.assertIn('\\\\"', value)
+        self.assertTrue(value.startswith('"') and value.endswith('"'))
+
+    def test_windows_batch_preserves_backend_and_escapes_percent(self):
+        with patch.object(desktop.sys, "platform", "win32"), \
+             patch.object(desktop, "ROOT", self.root / "100% ready!"):
+            path = desktop.install_launcher(self.destination, backend="cuda")
+            self.assertEqual(path.suffix, ".cmd")
+            self.assertEqual(desktop.install_launcher(self.destination, backend="cuda"), path)
+        content = path.read_text()
+        self.assertIn("100%% ready!", content)
+        self.assertIn("DisableDelayedExpansion", content)
+        self.assertIn("\\.venv\\Scripts\\python.exe", content)
+        self.assertIn("--backend cuda %*", content)
+        self.assertNotIn("call ", content.lower())
+
+    def test_windows_executable_resolves_release_layout(self):
+        from littlebit_runtime.cli import native_binary
+        binary = self.root / "build/cuda/bin/Release/llama-server.exe"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        with patch("littlebit_runtime.cli.platform.system", return_value="Windows"):
+            self.assertEqual(native_binary("cuda", "llama-server", self.root), binary)
+
     def test_missing_project_has_clear_error(self):
         path = desktop.install_launcher(self.destination)
         (self.root / "bin/lmengine-desktop").unlink()
