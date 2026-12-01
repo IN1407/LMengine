@@ -35,7 +35,7 @@ def setup():
             raise ValueError(f"{path} is checked out at {head}. This runtime requires {rev}.")
 
     git = ["git", "-C", str(ROOT / "llama.cpp"), "apply"]
-    for filename in ("llama-littlebit.patch", "server-memory.patch", "latent.patch"):
+    for filename in ("llama-littlebit.patch", "server-memory.patch", "latent.patch", "server-raw.patch"):
         patch = str(ROOT / "patches" / filename)
         if subprocess.run([*git, "--reverse", "--check", patch], capture_output=True).returncode != 0:
             subprocess.run([*git, "--check", patch], check=True)

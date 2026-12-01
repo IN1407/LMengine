@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const storeKey = "littlebit.conversations.v1";
 const newId = () => crypto.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
-const makeChat = model => ({ id: newId(), title: "New conversation", model, messages: [], draft: "", updated: Date.now() });
+const makeChat = model => ({ id: newId(), title: "New conversation", model, systemPrompt: "", messages: [], draft: "", updated: Date.now() });
 function readStore() {
   try {
     const data = JSON.parse(localStorage.getItem(storeKey));
@@ -89,6 +89,7 @@ function bytes(n) {
   if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + " GiB";
   return (n / 1024 ** 2).toFixed(1) + " MiB";
 }
+let chatParamsEditor = null;
 function telemetry() {
   const chat = current();
   const model = inventory.models.find(m => m.id === chat.model);
@@ -104,6 +105,12 @@ function telemetry() {
   $("prompt-count").textContent = Number.isFinite(u.prompt_tokens) ? fmt.format(u.prompt_tokens) : "—";
   $("output-count").textContent = Number.isFinite(u.completion_tokens) ? fmt.format(u.completion_tokens) : "—";
   $("speed").textContent = last?.speed > 0 ? last.speed.toFixed(1) + " tok/s" : "—";
+  const savedCtx = window.LMengineParams?.getModelParams("chat", chat.model)?.context_length;
+  const activeCtx = selectedActive && Number.isFinite(inventory.active_ctx) ? inventory.active_ctx : (savedCtx || inventory.default_ctx);
+  const nativeCtx = model?.native_context;
+  $("runtime-ctx").textContent = activeCtx
+    ? `${fmt.format(activeCtx)}${nativeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
+    : (nativeCtx ? `Native ${fmt.format(nativeCtx)}` : "—");
   $("weights").textContent = bytes(selectedActive ? inventory.model_bytes : null);
   $("memory").textContent = bytes(selectedActive ? inventory.rss_bytes : null);
 }
@@ -132,7 +139,7 @@ async function poll() {
     const oldModels = inventory.models;
     inventory = result;
     if (JSON.stringify(oldModels) !== JSON.stringify(result.models) || !current().model) {
-      modelOptions(); renderMessages();
+      modelOptions(); syncParamsDialogModel(); syncSystemPromptUI(); renderMessages();
     }
   } catch {
     inventory = {...inventory, status:"error", unreachable:true, rss_bytes:null, model_bytes:null};
@@ -232,14 +239,65 @@ function withCodeBlocks(container,text) {
     }
   });
 }
+function cleanResponse(value) {
+  let text = value || "";
+  // Hide chat protocol markers while retaining normal text and code.
+  text = text
+    .replace(/<\|(?:im_start|start_header_id|start)\|>\s*(?:assistant|model|user|system|developer)?\s*(?:<\|end_header_id\|>)?\s*/g, "")
+    .replace(/<start_of_turn>(?:model|user|system)?\s*/g, "")
+    .replace(/<\|turn>(?:model|user|system)?\s*(?:<\|channel>(?:final|analysis)\s*)?/g, "")
+    .replace(/<\|channel\|?>\s*(?:final|analysis|commentary|thought)\s*/g, "")
+    .replace(/<\|(?:im_end|eot_id|eom_id|eot|end_of_text|begin_of_text|endoftext|end_header_id|start_header_id|im_start|start|return|call|constrain|message|end|assistant|user|system|finetune_right_pad_id)\|>/g, "")
+    .replace(/<(?:end_of_turn|start_of_turn|bos|eos|s|\/s)>|<turn\|>|<channel\|>|<\|(?:turn|channel|message|end|endoftext)>|\[\/?INST\]/g, "");
+  try {
+    const message = JSON.parse(text);
+    if (message && message.role === "assistant" && typeof message.content === "string") text = message.content;
+  } catch {}
+  return text;
+}
+function showRaw(msg) {
+  const tokenInfo = Array.isArray(msg.raw?.response_token_ids)
+    ? ` (${fmt.format(msg.raw.response_token_ids.length)} generated tokens)`
+    : "";
+  $("raw-note").textContent = msg.raw?.note || (msg.raw?.protocol ? `${msg.raw.protocol}${tokenInfo}` : "") ||
+    (msg.raw ? `Complete templated prompt and raw sampled response, including special tokens${tokenInfo}.`
+      : msg.pending ? "The token trace will be available when generation finishes."
+        : "No token trace was saved for this reply. New replies include a Raw trace.");
+  $("raw-prompt").textContent = msg.raw?.prompt ?? "Unavailable";
+  $("raw-response").textContent = msg.raw?.response ?? (msg.raw?.note || "Unavailable");
+  $("raw-copy").disabled = !msg.raw || (msg.raw.prompt == null && msg.raw.response == null);
+  $("raw-copy").onclick = async () => {
+    try { await navigator.clipboard.writeText((msg.raw.prompt || "") + (msg.raw.response || "")); }
+    catch { notice("Copy is unavailable in this browser."); }
+  };
+  $("raw-dialog").showModal();
+}
 function displayParts(msg) {
-  const text = msg.content || "";
+  let rawText = msg.content || "";
+  const extraReasoning = [];
+  rawText = rawText
+    .replace(/<\|channel>thought\s*([\s\S]*?)(?:<channel\|>|$)/g, (_, inner) => {
+      const cleaned = cleanResponse(inner).trim();
+      if (cleaned) extraReasoning.push(cleaned);
+      return "";
+    })
+    .replace(/<\|channel\|>(?:thought|analysis)(?:\s*<\|message\|>)?\s*([\s\S]*?)(?=<\|end\|>|<\|start\|>|<\|channel\|>(?:final|commentary)|$)/g, (_, inner) => {
+      const cleaned = cleanResponse(inner).trim();
+      if (cleaned) extraReasoning.push(cleaned);
+      return "";
+    });
+  const text = cleanResponse(rawText);
   const open = text.indexOf("<think>");
-  if (open < 0) return {answer:text, reasoning:msg.reasoning || ""};
-  const end = text.indexOf("</think>",open + 7);
+  if (open < 0) {
+    return {
+      answer: text,
+      reasoning: [cleanResponse(msg.reasoning), ...extraReasoning].filter(Boolean).join("\n"),
+    };
+  }
+  const end = text.indexOf("</think>", open + 7);
   return {
-    answer: text.slice(0,open) + (end >= 0 ? text.slice(end + 8).trimStart() : ""),
-    reasoning: [msg.reasoning, text.slice(open + 7, end < 0 ? undefined : end).trim()].filter(Boolean).join("\n"),
+    answer: text.slice(0, open) + (end >= 0 ? text.slice(end + 8).trimStart() : ""),
+    reasoning: [cleanResponse(msg.reasoning), ...extraReasoning, text.slice(open + 7, end < 0 ? undefined : end).trim()].filter(Boolean).join("\n"),
   };
 }
 function renderMessages() {
@@ -268,6 +326,8 @@ function renderMessages() {
     if (msg.usage && Number.isFinite(msg.usage.completion_tokens)) status.push(fmt.format(msg.usage.completion_tokens) + " tokens");
     if (msg.speed > 0) status.push(msg.speed.toFixed(1) + " tok/s");
     meta.append(document.createTextNode(status.join(" · ")));
+    const raw = el("button", "raw-button", "Raw"); raw.type = "button";
+    raw.onclick = () => showRaw(msg); meta.append(raw);
     if (answer && running?.message !== msg.id) {
       const copy = el("button","icon-button"); copy.setAttribute("aria-label","Copy answer"); copy.append(icon("copy"));
       copy.onclick = async () => { try { await navigator.clipboard.writeText(answer); copy.textContent="Copied"; } catch { notice("Copy is unavailable in this browser."); } };
@@ -292,10 +352,51 @@ function updateControls() {
 function fitPrompt() {
   const input = $("prompt"); input.style.height = "auto"; input.style.height = Math.min(148,input.scrollHeight) + "px";
 }
+function modelDefaultSystemPrompt(modelId = current()?.model) {
+  return window.LMengineParams?.getModelParams("chat", modelId)?.system_prompt || "";
+}
+function syncSystemPromptUI({ keepInputValue = false } = {}) {
+  const chat = current();
+  const input = $("system-prompt");
+  const modelDefault = modelDefaultSystemPrompt(chat?.model);
+  const override = chat?.systemPrompt || "";
+  if (!keepInputValue && document.activeElement !== input) {
+    input.value = override;
+  }
+  input.placeholder = modelDefault.trim()
+    ? `Model default: ${modelDefault}`
+    : "e.g. Give clear, concise answers.";
+  const badge = $("system-prompt-badge");
+  if (badge) {
+    if (override.trim()) {
+      badge.textContent = "Custom";
+      badge.hidden = false;
+    } else if (modelDefault.trim()) {
+      badge.textContent = "Model default";
+      badge.hidden = false;
+    } else {
+      badge.textContent = "";
+      badge.hidden = true;
+    }
+  }
+  const status = $("system-prompt-status");
+  if (status) {
+    if (override.trim()) {
+      status.textContent = modelDefault.trim()
+        ? "Per-chat override active (overriding this model’s Parameters default). Clear to use the model default."
+        : "Saved with this chat. Applied using the selected model’s message format on your next reply.";
+    } else if (modelDefault.trim()) {
+      status.textContent = "Using this model’s default system prompt from Parameters. Type above to override for this chat only.";
+    } else {
+      status.textContent = "Saved with this chat. Applied using the selected model’s message format on your next reply.";
+    }
+  }
+}
 function renderAll() {
-  sidebar(); modelOptions(); telemetry();
+  sidebar(); modelOptions(); syncParamsDialogModel(); telemetry();
   $("chat-title").textContent = current().title;
   $("prompt").value = current().draft || "";
+  syncSystemPromptUI();
   fitPrompt(); renderMessages(); updateControls();
 }
 function redraw(chat) {
@@ -345,6 +446,14 @@ async function send() {
     const {answer,reasoning}=displayParts(m);
     return {role:"assistant",content:answer,...(reasoning ? {reasoning_content:reasoning} : {})};
   });
+  try { await settingsReady; } catch {}
+  const modelParams = { ...(window.LMengineParams?.getModelParams("chat", model) || {}) };
+  const systemPrompt = chat.systemPrompt?.trim() ? chat.systemPrompt : (modelParams.system_prompt || "");
+  delete modelParams.system_prompt;
+  delete modelParams.use_ssd;
+  delete modelParams.ram_budget_gb;
+  if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
+  if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
   const reply = {id:newId(),role:"assistant",model,ssd:use_ssd,content:"",reasoning:"",pending:true};
   const controller = new AbortController();
   running = {controller, chat:chat.id, message:reply.id};
@@ -353,7 +462,7 @@ async function send() {
   let first, last;
   try {
     const response=await fetch("/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({model,messages,use_ssd,ram_budget_gb,stream:true,stream_options:{include_usage:true},max_tokens:512}),signal:controller.signal});
+      body:JSON.stringify({model,messages,use_ssd,ram_budget_gb,include_raw:true,stream:true,stream_options:{include_usage:true},...modelParams}),signal:controller.signal});
     if (!response.ok) {
       const detail=await response.text();
       let problem; try { problem=JSON.parse(detail).error; } catch {}
@@ -367,6 +476,7 @@ async function send() {
         last=performance.now(); if (first == null) first=last;
         reply.content+=delta.content || ""; reply.reasoning+=delta.reasoning_content || delta.reasoning || "";
       }
+      if (event.raw) reply.raw=event.raw;
       if (event.usage) reply.usage=event.usage;
       else if (event.timings) {
         const timings = event.timings;
@@ -390,6 +500,60 @@ async function send() {
     sidebar(); updateControls(); save(); poll();
   }
 }
+function syncParamsDialogModel() {
+  if (!chatParamsEditor) return;
+  const chat = current();
+  const modelObj = inventory.models.find(m => m.id === chat.model) || (chat.model ? { id: chat.model, name: chat.model } : null);
+  chatParamsEditor.setModel(modelObj);
+}
+if (window.LMengineParams && $("chat-params-mount")) {
+  chatParamsEditor = window.LMengineParams.createEditor($("chat-params-mount"), {
+    scope: "chat",
+    getExtraParams: () => {
+      const chat = current();
+      const eligible = Boolean(inventory.models.find(m => m.id === chat.model)?.ssd?.eligibleMoE);
+      const use_ssd = eligible && Boolean(chat.use_ssd);
+      if (!use_ssd) return { use_ssd: null, ram_budget_gb: null };
+      const budgetEl = $("ssd-budget");
+      const raw = String(budgetEl?.value ?? "").trim();
+      if (budgetEl?.validity?.badInput || (raw && typeof budgetEl.reportValidity === "function" && !budgetEl.reportValidity())) {
+        throw new Error("RAM budget must be between 2 and 1024 GiB.");
+      }
+      if (raw) {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 2 || n > 1024) {
+          throw new Error("RAM budget must be between 2 and 1024 GiB.");
+        }
+        return { use_ssd: true, ram_budget_gb: n };
+      }
+      return {
+        use_ssd: true,
+        ram_budget_gb: Number.isFinite(chat.ram_budget_gb) ? chat.ram_budget_gb : null,
+      };
+    },
+    onApplied: () => {
+      syncSystemPromptUI();
+      telemetry();
+      poll();
+    },
+  });
+}
+$("params-open").onclick = async () => {
+  try { await window.LMengineParams?.refreshSettings(); } catch {}
+  syncParamsDialogModel();
+  $("params-dialog").showModal();
+};
+$("params-close").onclick = () => $("params-dialog").close();
+window.addEventListener("lmengine-settings-changed", () => {
+  syncSystemPromptUI();
+  telemetry();
+});
+$("system-prompt").oninput = () => {
+  current().systemPrompt = $("system-prompt").value;
+  syncSystemPromptUI({ keepInputValue: true });
+  saveSoon();
+};
+$("raw-close").onclick = () => $("raw-dialog").close();
 $("new-chat").onclick = newChat;
 $("open-sidebar").onclick = () => mobileSidebar(true);
 $("close-sidebar").onclick = () => mobileSidebar(false);
@@ -397,6 +561,8 @@ $("scrim").onclick = () => mobileSidebar(false);
 $("models").onchange = e => {
   current().model=e.target.value;
   if (!inventory.models.find(m => m.id === e.target.value)?.ssd?.eligibleMoE) current().use_ssd=false;
+  syncParamsDialogModel();
+  syncSystemPromptUI();
   telemetry(); updateControls(); save();
 };
 $("ssd-toggle").onchange = e => { current().use_ssd=e.target.checked; telemetry(); updateControls(); save(); };
@@ -420,4 +586,5 @@ for (const btn of document.querySelectorAll("[data-prompt]")) btn.onclick=() => 
 };
 
 window.addEventListener("models-updated", poll);
+const settingsReady = window.LMengineParams?.refreshSettings().then(() => { syncParamsDialogModel(); syncSystemPromptUI(); telemetry(); }).catch(() => {});
 renderAll(); poll(); setInterval(poll, 2000);

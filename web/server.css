@@ -1,7 +1,8 @@
 #server-open { display:flex; align-items:center; gap:10px; width:100%; padding:11px 13px; margin:-16px 0 24px; border:1px solid #294761; border-radius:9px; color:#cce6ff; background:#12263a; text-align:left; font-size:14px; font-weight:600 }
 #server-open:hover { background:#193650; border-color:#4d92be }
 #server-open svg { color:#6cc8ff; width:17px }
-#server-dialog { width:min(780px,calc(100vw - 32px)); max-width:none; max-height:calc(100dvh - 32px); padding:0; overflow:auto; border:1px solid #304b66; border-radius:18px; background:#0b1523; color:#e6f2ff }
+#server-dialog { width:min(860px,calc(100vw - 32px)); max-width:none; max-height:calc(100dvh - 32px); padding:0; overflow:auto; border:1px solid #304b66; border-radius:18px; background:#0b1523; color:#e6f2ff }
+.server-params-mount { margin:14px 0 4px }
 #server-dialog::backdrop { background:#020710cb; backdrop-filter:blur(4px) }
 .server-header { display:flex; justify-content:space-between; gap:20px; padding:26px 30px; background:radial-gradient(ellipse at 20% 0%,#173859,#101e30 60%); border-bottom:1px solid #263d55 }
 .server-kicker,.server-copy-row span,.server-metrics span { color:#79b9e2; font-size:11px; font-weight:700; letter-spacing:.12em }
@@ -16,7 +17,7 @@
 .server-state.active { color:#83e8cc; border-color:#286d62; background:#133d3a }
 .server-row,.server-actions { display:flex; align-items:end; flex-wrap:wrap; gap:9px }
 .server-row label,.server-label,.server-ssd label { color:#bed1e4; font-size:13px }
-#server-dialog input[type=number],#server-dialog select { display:block; width:100%; margin-top:6px; padding:9px 10px; border:1px solid #3b5570; border-radius:8px; background:#091725; color:#e6f2ff; font-size:14px }
+#server-port,#server-model,#server-budget { display:block; width:100%; margin-top:6px; padding:9px 10px; border:1px solid #3b5570; border-radius:8px; background:#091725; color:#e6f2ff; font-size:14px }
 .server-row label { width:120px }
 .server-primary,.server-secondary { padding:9px 13px; border-radius:8px; font-size:13px; font-weight:650 }
 .server-primary { border:1px solid #40a8ed; color:white; background:linear-gradient(120deg,#1374df,#168fe8) }

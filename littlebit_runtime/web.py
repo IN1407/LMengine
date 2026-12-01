@@ -23,11 +23,27 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from .parameters import (
+    ALL_PARAM_KEYS,
+    LOAD_KEYS,
+    SettingsStore,
+    merge_chat_and_request,
+    native_context_length,
+    split_load_options,
+    translate_generation_payload,
+    truncate_messages,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/style.css": ("style.css", "text/css"), "/hub.js": ("hub.js", "text/javascript"),
           "/hub.css": ("hub.css", "text/css"), "/server.js": ("server.js", "text/javascript"),
-          "/server.css": ("server.css", "text/css")}
+          "/server.css": ("server.css", "text/css"), "/params.js": ("params.js", "text/javascript"),
+          "/params.css": ("params.css", "text/css")}
+
+
+class ClientInputError(ValueError):
+    """Client-fixable request validation or context-limit error returning HTTP 400."""
 
 
 def reject_json_constant(value):
@@ -43,10 +59,11 @@ class Model:
     ssd: dict | None = None
     available: bool = True
     reason: str | None = None
+    native_context: int | None = None
 
     def describe(self):
         return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": self.ssd,
-                "available": self.available, "reason": self.reason}
+                "available": self.available, "reason": self.reason, "native_context": self.native_context}
 
 
 def hub_manifest(path, directory):
@@ -211,6 +228,11 @@ def discover(directory, native_backend):
             ident = "transformers/" + path.relative_to(directory).as_posix()
             library[ident] = Model(ident, checkpoint_name(path, directory), "unavailable", path,
                                    available=False, reason="Missing config.json. Copy the model configuration and tokenizer files alongside the weights.")
+    for ident, model in list(library.items()):
+        library[ident] = Model(
+            model.id, model.name, model.backend, model.path, model.ssd,
+            model.available, model.reason, native_context_length(model.path),
+        )
     return library
 
 
@@ -245,8 +267,10 @@ def resident_tree_bytes(pid):
 
 
 class Worker:
-    def __init__(self, model, ctx, use_ssd=False, ram_budget_gb=None):
+    def __init__(self, model, ctx, use_ssd=False, ram_budget_gb=None, load_options=None):
         self.model = model
+        self.ctx = ctx
+        self.load_options = dict(load_options or {})
         self.use_ssd, self.ram_budget_gb = use_ssd, ram_budget_gb
         self.model_bytes = None
         self.state = "loading"
@@ -260,7 +284,14 @@ class Worker:
             command = command_for_model(model.path, host="127.0.0.1", port=self.port,
                                         budget_gb=ram_budget_gb, ctx=ctx, backend=model.backend)
         elif model.backend == "mlx":
-            command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "mlx-server", "--model", str(model.path), *addr]
+            command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "mlx-server",
+                       "--model", str(model.path), "--ctx-size", str(ctx)]
+            step = self.load_options.get("ubatch_size") or self.load_options.get("batch_size")
+            if step is not None:
+                command += ["--prefill-step-size", str(step)]
+            if self.load_options.get("kv_bits") is not None:
+                command += ["--kv-bits", str(self.load_options["kv_bits"])]
+            command += addr
         elif model.backend.startswith("torch-"):
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("torch-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
@@ -276,8 +307,32 @@ class Worker:
             binary = native_binary(model.backend, "llama-server", root=ROOT)
             if not binary.is_file():
                 raise ValueError(f"Build the {model.backend} backend with bin/lmengine build --backend {model.backend}")
+            ngl = "0" if model.backend == "cpu" else str(self.load_options.get("gpu_layers", "auto"))
             command = [str(binary), "-m", str(model.path), "--alias", model.id, "-c", str(ctx),
-                       "--parallel", "1", "-ngl", "0" if model.backend == "cpu" else "auto", *addr]
+                       "--parallel", "1", "-ngl", ngl]
+            if self.load_options.get("threads") is not None:
+                command += ["-t", str(self.load_options["threads"])]
+            if self.load_options.get("batch_size") is not None:
+                command += ["-b", str(self.load_options["batch_size"])]
+            if self.load_options.get("ubatch_size") is not None:
+                command += ["-ub", str(self.load_options["ubatch_size"])]
+            if self.load_options.get("flash_attn") is not None:
+                command += ["-fa", str(self.load_options["flash_attn"])]
+            if "kv_offload" in self.load_options:
+                command.append("-kvo" if self.load_options["kv_offload"] else "-nkvo")
+            if self.load_options.get("cache_type_k") is not None:
+                command += ["-ctk", str(self.load_options["cache_type_k"])]
+            if self.load_options.get("cache_type_v") is not None:
+                command += ["-ctv", str(self.load_options["cache_type_v"])]
+            if self.load_options.get("load_mode") is not None:
+                command += ["-lm", str(self.load_options["load_mode"])]
+            if self.load_options.get("rope_freq_base") is not None:
+                command += ["--rope-freq-base", str(self.load_options["rope_freq_base"])]
+            if self.load_options.get("rope_freq_scale") is not None:
+                command += ["--rope-freq-scale", str(self.load_options["rope_freq_scale"])]
+            if "ctx_shift" in self.load_options:
+                command.append("--context-shift" if self.load_options["ctx_shift"] else "--no-context-shift")
+            command += addr
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         env={**os.environ, "LITTLEBIT_REPORT_MEMORY": "1", "NO_COLOR": "1"},
                                         text=True, errors="replace", start_new_session=True)
@@ -333,6 +388,7 @@ class Engine:
         self.directory, self.native_backend = Path(directory).resolve(), backend
         self.library = discover(directory, backend)
         self.ctx = ctx
+        self.settings = SettingsStore(self.directory)
         self.worker = None
         self.lock = threading.Lock()
         self.closing = threading.Event()
@@ -379,18 +435,28 @@ class Engine:
             if not self.closing.is_set():
                 self.library = fresh
 
-    def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None):
+    def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None, load_options=None):
         if not model.available:
             raise ValueError(model.reason or "This checkpoint is unavailable")
         if self.closing.is_set():
             raise ValueError("The local chat server is stopping")
         if cancelled is not None and cancelled():
             raise ValueError("Request cancelled while loading the model")
-        if (self.worker and self.worker.model == model and self.worker.process.poll() is None and
-                self.worker.use_ssd == use_ssd and self.worker.ram_budget_gb == ram_budget_gb):
-            return self.worker
+        effective_ctx, _, _, extra_load = split_load_options(load_options, self.ctx)
+        existing = self.worker
+        if existing and existing.model == model and existing.process.poll() is None:
+            existing_ctx = existing.ctx if isinstance(getattr(existing, "ctx", None), int) else self.ctx
+            existing_load = existing.load_options if isinstance(getattr(existing, "load_options", None), dict) else {}
+            if (existing.use_ssd == use_ssd and existing.ram_budget_gb == ram_budget_gb and
+                    existing_ctx == effective_ctx and existing_load == extra_load):
+                return existing
         self.stop()
-        worker = self.worker = Worker(model, self.ctx, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb)
+        if extra_load:
+            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
+                                          ram_budget_gb=ram_budget_gb, load_options=extra_load)
+        else:
+            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
+                                          ram_budget_gb=ram_budget_gb)
         try:
             if self.closing.is_set():
                 raise ValueError("The local chat server is stopping")
@@ -430,9 +496,14 @@ class Engine:
             ssd_available = available(next((m.backend for m in self.library.values() if m.id.startswith("gguf/")), "auto"))
         except (ImportError, OSError, ValueError):
             ssd_available = False
+        active_ctx = worker.ctx if alive and isinstance(getattr(worker, "ctx", None), int) else (self.ctx if alive else None)
+        active_load = dict(worker.load_options) if alive and isinstance(getattr(worker, "load_options", None), dict) else {}
         return {"models": [m.describe() for m in self.library.values()],
                 "active": worker.model.id if worker else None,
                 "status": state,
+                "default_ctx": self.ctx,
+                "active_ctx": active_ctx,
+                "active_load_options": active_load,
                 "model_bytes": worker.model_bytes if alive else None,
                 "rss_bytes": resident_tree_bytes(worker.process.pid) if alive and getattr(worker, "use_ssd", False) else
                              resident_bytes(worker.process.pid) if alive else None,
@@ -455,7 +526,12 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "stop":
                 service.stop()
             elif action == "load":
-                service.load(body.get("model"), body.get("use_ssd", False), body.get("ram_budget_gb"))
+                service.load(
+                    body.get("model"),
+                    body.get("use_ssd") if "use_ssd" in body else None,
+                    body.get("ram_budget_gb") if "ram_budget_gb" in body else None,
+                    params=body.get("params"),
+                )
             elif action == "unload":
                 service.unload()
             else:
@@ -555,6 +631,102 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _read_json_body(self, max_bytes=65536, label="request"):
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= max_bytes:
+            raise OverflowError(f"{label} must fit within {max_bytes // 1024} KiB")
+        return json.loads(self.rfile.read(size), parse_constant=reject_json_constant)
+
+    def settings_request(self, body):
+        engine = self.server.engine
+        try:
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
+            action = body.get("action", "set")
+            scope = body.get("scope", "chat")
+            model_id = body.get("model")
+            if not isinstance(model_id, str) or not model_id:
+                raise ValueError("model must be a non-empty string")
+            if action == "reset":
+                saved = engine.settings.reset_model_params(scope, model_id)
+            elif action == "set":
+                if model_id not in engine.library:
+                    raise ValueError("Select an available local model")
+                if "params" in body and body["params"] is not None:
+                    if not isinstance(body["params"], dict):
+                        raise ValueError("params must be a JSON object")
+                    raw_params = body["params"]
+                else:
+                    raw_params = {}
+                if raw_params.get("use_ssd") is True:
+                    if not (engine.library[model_id].ssd or {}).get("eligibleMoE"):
+                        raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
+                saved = engine.settings.set_model_params(
+                    scope, model_id, raw_params, replace=bool(body.get("replace", False))
+                )
+            else:
+                raise ValueError("Unknown settings action")
+            if body.get("apply") is True and scope == "chat" and model_id in engine.library:
+                model = engine.library[model_id]
+                if not engine.lock.acquire(blocking=False):
+                    return self.reply(409, {"error": {"message": "Another reply is in progress. Reload when it finishes."}})
+                try:
+                    use_ssd = bool(saved.get("use_ssd", False))
+                    ram_budget_gb = saved.get("ram_budget_gb") if use_ssd else None
+                    load_opts = {k: v for k, v in saved.items() if k in LOAD_KEYS - {"use_ssd", "ram_budget_gb"}}
+                    if load_opts:
+                        engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb, load_options=load_opts)
+                    else:
+                        engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb)
+                finally:
+                    engine.lock.release()
+            return self.reply(200, {
+                "scope": scope, "model": model_id, "params": saved,
+                "settings": engine.settings.snapshot(),
+            })
+        except (ValueError, TypeError) as error:
+            return self.reply(400, {"error": {"message": str(error)}})
+
+    def presets_request(self, path, body):
+        engine = self.server.engine
+        try:
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
+            if path == "/api/presets":
+                if "params" in body and body["params"] is not None:
+                    if not isinstance(body["params"], dict):
+                        raise ValueError("params must be a JSON object")
+                    raw_params = body["params"]
+                else:
+                    raw_params = {}
+                entry = engine.settings.save_preset(
+                    body.get("name"), raw_params, preset_id=body.get("preset_id")
+                )
+                return self.reply(200, {"preset": entry, "settings": engine.settings.snapshot()})
+            if path == "/api/presets/apply":
+                scope = body.get("scope", "chat")
+                model_id = body.get("model")
+                if not isinstance(model_id, str) or model_id not in engine.library:
+                    raise ValueError("Select an available local model")
+                preset_id = body.get("preset_id")
+                preset = engine.settings.snapshot()["presets"].get(preset_id) if isinstance(preset_id, str) else None
+                if preset and preset["params"].get("use_ssd") is True:
+                    if not (engine.library[model_id].ssd or {}).get("eligibleMoE"):
+                        raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
+                applied = engine.settings.apply_preset(preset_id, scope, model_id)
+                return self.reply(200, {
+                    "scope": scope, "model": model_id, "params": applied,
+                    "settings": engine.settings.snapshot(),
+                })
+            if path == "/api/presets/delete":
+                removed = engine.settings.delete_preset(body.get("preset_id"))
+                return self.reply(200, {"deleted": removed["id"], "settings": engine.settings.snapshot()})
+            return self.reply(404, {"error": {"message": "Unknown preset endpoint"}})
+        except KeyError as error:
+            return self.reply(404, {"error": {"message": error.args[0]}})
+        except (ValueError, TypeError) as error:
+            return self.reply(400, {"error": {"message": str(error)}})
+
     def do_GET(self):
         if not self.loopback():
             return
@@ -562,6 +734,8 @@ class Handler(BaseHTTPRequestHandler):
         path = route.path
         if path == "/api/models":
             self.reply(200, self.server.engine.status())
+        elif path == "/api/settings":
+            self.reply(200, self.server.engine.settings.snapshot())
         elif path == "/api/server":
             self.server_request()
         elif path.startswith("/api/hub/"):
@@ -577,30 +751,90 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.loopback():
             return
-        if self.path in ("/api/hub/download", "/api/hub/cancel") or self.path.startswith("/api/server/"):
+        if self.path in ("/api/hub/download", "/api/hub/cancel", "/api/settings",
+                         "/api/presets", "/api/presets/apply", "/api/presets/delete") or self.path.startswith("/api/server/"):
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 65536:
-                    return self.reply(413, {"error": {"message": "Download request must fit within 64 KiB"}})
-                body = json.loads(self.rfile.read(size), parse_constant=reject_json_constant)
+                body = self._read_json_body(65536, "Control request")
+            except OverflowError as error:
+                return self.reply(413, {"error": {"message": str(error)}})
             except (ValueError, TypeError):
-                return self.reply(400, {"error": {"message": "Expected a valid JSON download request"}})
+                return self.reply(400, {"error": {"message": "Expected a valid JSON request"}})
+            if self.path == "/api/settings":
+                return self.settings_request(body)
+            if self.path == "/api/presets" or self.path.startswith("/api/presets/"):
+                return self.presets_request(self.path, body)
             if self.path.startswith("/api/server/"):
                 return self.server_request(self.path.removeprefix("/api/server/"), body)
             return self.hub_request(self.path, body=body)
         if self.path != "/v1/chat/completions":
             return self.reply(404, {"error": {"message": "Unknown path"}})
         try:
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 4 * 1024 * 1024:
-                return self.reply(413, {"error": {"message": "Chat must fit within 4 MiB"}})
-            body = json.loads(self.rfile.read(size), parse_constant=reject_json_constant)
+            body = self._read_json_body(4 * 1024 * 1024, "Chat")
+        except OverflowError as error:
+            return self.reply(413, {"error": {"message": str(error)}})
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
         return self.chat_request(body)
 
+    def native_trace(self, worker, event, *, streamed=False):
+        verbose = event.pop("__verbose", None)
+        if isinstance(verbose, dict) and "prompt" in verbose:
+            tokens = verbose.get("tokens", [])
+            completion_tokens = ((event.get("usage") or {}).get("completion_tokens")) or 0
+            if not tokens and streamed and getattr(worker, "use_ssd", False) and completion_tokens > 0:
+                event["raw"] = {
+                    "prompt": verbose["prompt"],
+                    "response": None,
+                    "response_token_ids": [],
+                    "protocol": "llama-server-ssd-stream-unpatched",
+                    "note": "Streamed InferSSD mode does not expose generated token IDs; disable SSD offload or use non-streamed mode for full raw tokens.",
+                }
+                return event
+            conn = HTTPConnection("127.0.0.1", worker.port, timeout=30)
+            try:
+                conn.request("POST", "/detokenize", json.dumps({"tokens": tokens}), {"Content-Type": "application/json"})
+                result = conn.getresponse()
+                data = json.loads(result.read())
+                if result.status != 200:
+                    raise ValueError("Could not decode raw generation tokens")
+                event["raw"] = {"prompt": verbose["prompt"], "response": data["content"],
+                                "response_token_ids": tokens}
+            finally:
+                conn.close()
+        return event
+
+    def _gguf_count_tokens(self, worker, candidate_messages, chat_template_kwargs=None):
+        tpl_body = {"messages": candidate_messages}
+        if chat_template_kwargs:
+            tpl_body["chat_template_kwargs"] = chat_template_kwargs
+        conn = HTTPConnection("127.0.0.1", worker.port, timeout=30)
+        try:
+            conn.request("POST", "/apply-template", json.dumps(tpl_body), {"Content-Type": "application/json"})
+            res = conn.getresponse()
+            raw = res.read()
+            if res.status != HTTPStatus.OK:
+                detail = None
+                try:
+                    parsed = json.loads(raw)
+                    err = parsed.get("error")
+                    detail = err.get("message") if isinstance(err, dict) else err
+                except (ValueError, AttributeError):
+                    pass
+                raise ClientInputError(str(detail or "Failed to apply chat template"))
+            rendered = json.loads(raw).get("prompt", "")
+            tok_body = {"content": rendered, "add_special": True, "parse_special": True}
+            conn.request("POST", "/tokenize", json.dumps(tok_body), {"Content-Type": "application/json"})
+            tok_res = conn.getresponse()
+            tok_raw = tok_res.read()
+            if tok_res.status != HTTPStatus.OK:
+                raise ValueError("Failed to tokenize formatted prompt")
+            return len(json.loads(tok_raw).get("tokens", []))
+        finally:
+            conn.close()
+
     def chat_request(self, body):
         engine = self.server.engine
+        scope = getattr(self, "_settings_scope", "chat")
         try:
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat request")
@@ -609,12 +843,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Select an available local model")
             if not model.available:
                 raise ValueError(model.reason or "This checkpoint is unavailable")
-            use_ssd = body.get("use_ssd", False)
+            settings_store = getattr(engine, "settings", None)
+            saved = settings_store.get_model_params("chat", model.id) if (scope == "chat" and settings_store) else {}
+            use_ssd = body["use_ssd"] if "use_ssd" in body and body["use_ssd"] is not None else bool(saved.get("use_ssd", False))
             if type(use_ssd) is not bool:
                 raise ValueError("use_ssd must be a boolean")
             if use_ssd and not (model.ssd or {}).get("eligibleMoE"):
                 raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
-            ram_budget_gb = body.get("ram_budget_gb") if use_ssd else None
+            raw_budget = body.get("ram_budget_gb") if "ram_budget_gb" in body else saved.get("ram_budget_gb")
+            ram_budget_gb = raw_budget if use_ssd else None
             if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
                     not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
                 raise ValueError("ram_budget_gb must be between 2 and 1024 GiB")
@@ -622,18 +859,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) and
                     m.get("role") in ("user", "assistant", "system") and isinstance(m.get("content"), str) for m in messages):
                 raise ValueError("Expected text chat messages")
+            if "include_raw" in body and type(body["include_raw"]) is not bool:
+                raise ValueError("include_raw must be a boolean")
             if "stream" in body and not isinstance(body["stream"], bool):
                 raise ValueError("stream must be a boolean")
             if "stream_options" in body and (not isinstance(body["stream_options"], dict) or
                     any(key != "include_usage" for key in body["stream_options"]) or
                     not isinstance(body["stream_options"].get("include_usage"), bool)):
                 raise ValueError("stream_options must contain a boolean include_usage")
-            if "max_tokens" in body and (type(body["max_tokens"]) is not int or body["max_tokens"] < 1):
-                raise ValueError("max_tokens must be a positive integer")
-            for name in ("temperature", "top_p"):
-                if name in body and (type(body[name]) not in (int, float) or not math.isfinite(body[name]) or
-                        body[name] < 0 or (name == "top_p" and body[name] > 1)):
-                    raise ValueError(f"{name} must be a finite, nonnegative number" + (" at most 1" if name == "top_p" else ""))
+            merged_params = merge_chat_and_request(saved, body)
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
         if not engine.lock.acquire(blocking=False):
@@ -644,20 +878,83 @@ class Handler(BaseHTTPRequestHandler):
         started = False
         done = threading.Event()
         try:
-            worker = engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb, cancelled=self.disconnected)
-            # Pass only chat generation parameters to the local inference server.
-            payload = {k: body[k] for k in ("temperature", "top_p", "max_tokens", "stream", "stream_options") if k in body}
+            _, _, _, extra_load = split_load_options(merged_params, engine.ctx)
+            select_load = {}
+            if "context_length" in merged_params:
+                select_load["context_length"] = merged_params["context_length"]
+            select_load.update(extra_load)
+            if select_load:
+                worker = engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
+                                       cancelled=self.disconnected, load_options=select_load)
+            else:
+                worker = engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb, cancelled=self.disconnected)
+            effective_ctx = merged_params.get("context_length") or (
+                worker.ctx if isinstance(getattr(worker, "ctx", None), int) else engine.ctx
+            )
+            messages = [{"role": m["role"], "content": m["content"]} for m in messages]
+            max_input = merged_params.get("max_input_tokens")
+            overflow = merged_params.get("overflow_policy", "error")
+            prompt_tokens = None
+            if model.id.startswith("gguf/") and (max_input is not None or overflow == "truncate"):
+                if overflow == "truncate":
+                    if max_input is not None:
+                        limit = min(max_input, max(1, effective_ctx - 1))
+                    else:
+                        reserve = merged_params.get("max_tokens", 512)
+                        if reserve < 1 or reserve >= effective_ctx:
+                            reserve = max(1, min(512, effective_ctx // 4))
+                        limit = max(1, effective_ctx - min(reserve, max(1, effective_ctx - 1)))
+                    chat_kwargs = {"enable_thinking": bool(merged_params["enable_thinking"])} if "enable_thinking" in merged_params else None
+                    try:
+                        messages, _, prompt_tokens = truncate_messages(
+                            messages,
+                            lambda msgs: self._gguf_count_tokens(worker, msgs, chat_kwargs),
+                            limit,
+                        )
+                    except ClientInputError:
+                        raise
+                    except ValueError as err:
+                        raise ClientInputError(str(err)) from err
+                else:
+                    chat_kwargs = {"enable_thinking": bool(merged_params["enable_thinking"])} if "enable_thinking" in merged_params else None
+                    prompt_tokens = self._gguf_count_tokens(worker, messages, chat_kwargs)
+                    if prompt_tokens > max_input:
+                        raise ClientInputError(
+                            f"Prompt uses {prompt_tokens} tokens, exceeding max_input_tokens ({max_input}). "
+                            f"Shorten the prompt or switch overflow_policy to 'truncate'."
+                        )
+
+            backend_kind = ("mlx" if model.backend == "mlx"
+                            else "torch" if model.backend.startswith("torch-")
+                            else "hf" if model.backend.startswith("hf-")
+                            else "coconut" if model.backend.startswith("coconut-")
+                            else "gguf")
+            payload = {k: body[k] for k in ("stream", "stream_options", "include_raw") if k in body}
+            payload.update(translate_generation_payload(
+                merged_params, backend=backend_kind, context_length=effective_ctx, prompt_tokens=prompt_tokens,
+            ))
+            if backend_kind != "gguf":
+                if max_input is not None:
+                    payload["max_input_tokens"] = max_input
+                if "overflow_policy" in merged_params:
+                    payload["overflow_policy"] = overflow
             payload.update(model=str(model.path) if model.backend == "mlx" else model.path.name if use_ssd else model.id,
-                           messages=[{"role": m["role"], "content": m["content"]} for m in messages])
+                           messages=messages)
             if model.backend != "mlx":
                 payload["timings_per_token"] = True
+            native_trace = body.get("include_raw") and model.id.startswith("gguf/")
+            if native_trace:
+                payload.update(verbose=True, return_tokens=True)
             conn = HTTPConnection("127.0.0.1", worker.port, timeout=300)
             conn.request("POST", self.path, json.dumps(payload), {"Content-Type": "application/json"})
             if payload.get("stream") and conn.sock is not None:
                 threading.Thread(target=self.watch_disconnect, args=(conn.sock, done), daemon=True).start()
             response = conn.getresponse()
             if response.status != HTTPStatus.OK or not payload.get("stream"):
-                return self.reply(response.status, response.read(), "application/json")
+                data = response.read()
+                if response.status == HTTPStatus.OK and native_trace:
+                    data = self.native_trace(worker, json.loads(data), streamed=False)
+                return self.reply(response.status, data, "application/json")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -665,6 +962,9 @@ class Handler(BaseHTTPRequestHandler):
             started = True
             completed = False
             for line in response:
+                if native_trace and line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+                    event = self.native_trace(worker, json.loads(line[5:]), streamed=True)
+                    line = b"data: " + json.dumps(event).encode() + b"\n"
                 self.wfile.write(line)
                 self.wfile.flush()
                 if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
@@ -673,6 +973,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.stream_error("The model stream ended before completion")
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except ClientInputError as error:
+            if not started:
+                self.reply(400, {"error": {"message": str(error)}})
         except (ValueError, OSError, TimeoutError, HTTPException) as error:
             if self.disconnected():
                 return

@@ -49,6 +49,33 @@ class ReferenceTest(unittest.TestCase):
             chat_template="{{ messages[0]['content'] }}")
         self.assertEqual(encode_messages(tokenizer, [{"role": "user", "content": "Hello"}]), [1])
 
+    def test_system_template_and_raw_trace_keep_eos_separate_from_display(self):
+        class RawTokenizer(Tokenizer):
+            chat_template = "custom"
+            def apply_chat_template(self, messages, **kwargs):
+                self.messages = messages
+                return [1, 2]
+            def decode(self, ids, skip_special_tokens=True, **kwargs):
+                return "".join("ABCD"[i] if i else ("" if skip_special_tokens else "<eos>") for i in ids)
+        tokenizer = RawTokenizer()
+        engine = ReferenceEngine(ToyModel(), Backend, tokenizer, "test", 32)
+        messages = [{"role": "system", "content": "Be concise"}, {"role": "user", "content": "Hi"}]
+        chunks = list(engine.reply({"messages": messages, "max_tokens": 8, "include_raw": True}))
+        self.assertEqual(tokenizer.messages, messages)
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks), "CD")
+        self.assertEqual(chunks[-1]["raw"]["response"], "CD<eos>")
+        self.assertEqual(chunks[-1]["raw"]["response_token_ids"], [2, 3, 0])
+        self.assertEqual(chunks[-1]["raw"]["prompt_token_ids"], [1, 2])
+
+    def test_template_rejecting_system_role_returns_clear_error(self):
+        from jinja2 import TemplateError
+        class StrictTokenizer(Tokenizer):
+            chat_template = "strict"
+            def apply_chat_template(self, messages, **kwargs):
+                raise TemplateError("System role is unsupported")
+        with self.assertRaisesRegex(ValueError, "chat template rejected.*System role"):
+            encode_messages(StrictTokenizer(), [{"role": "system", "content": "Hello"}])
+
     def test_state_and_stop(self):
         model = ToyModel()
         ids = torch.tensor([[1, 2]])

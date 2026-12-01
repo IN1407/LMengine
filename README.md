@@ -183,13 +183,57 @@ protocol. It runs on Apple MPS, CUDA, or CPU; it does not use the GGUF or MLX
 loader. A large BF16/F16 checkpoint can require substantial memory, and the
 current generation loop recomputes the full prefix for every token.
 
+### System prompt and Raw view
+
+Open **System prompt** in the sidebar to save instructions for the current chat.
+Each request sends them as a system message to the selected model's chat
+formatter. Changing models uses the new model's template. Jinja templates that
+reject system roles report an error rather than dropping the instructions (while
+`llama.cpp`'s chat adapter folds system instructions into the first user message
+when a template lacks a dedicated system role). MCPilot retains its trained JSON
+message protocol, including the system message.
+
+Normal chat hides turn markers and separates thinking/reasoning blocks. Each new
+assistant reply has a **Raw** button showing the complete token-decoded prompt
+and sampled response, including special and stopping tokens. Raw traces are
+saved with chat history in browser storage. They become available when
+generation finishes; older or interrupted replies may have no trace. MCPilot's
+continuous latent slot is described separately because it has no printable token
+representation. API clients can request the same trace with `include_raw: true`.
+Native GGUF workers need the included `server-raw.patch` and a rebuilt
+`llama-server` for full streamed response token traces.
+
+### Model parameters and Presets
+
+Click **Parameters** in the chat topbar (or configure a model inside **Local
+server**) to set per-model overrides saved in `models/.lmengine-settings.json`:
+
+- **Context & token limits**: `context_length` (shows native model context
+  alongside active context), `max_input_tokens`, `overflow_policy` (`error` vs
+  rolling `truncate` preserving system prompts and the latest message),
+  `max_tokens` (`-1` for unlimited), `n_keep`, and `enable_thinking`.
+- **Sampling & penalties**: `temperature`, `top_p`, `top_k`, `min_p`,
+  `typical_p`, `seed`, `stop`, `repeat_penalty`, `repeat_last_n`,
+  `presence_penalty`, `frequency_penalty`, DRY, XTC, and Mirostat.
+- **Load & hardware options** (reload the worker when changed): `gpu_layers`,
+  `threads`, `batch_size`, `ubatch_size`, `flash_attn`, `kv_offload`,
+  `cache_type_k` / `cache_type_v`, `kv_bits` (MLX), `load_mode` (`mmap`/`mlock`),
+  `rope_freq_base`, `rope_freq_scale`, and `ctx_shift`.
+- **Presets**: save named parameter sets and apply, update, or delete them on
+  either Chat models or Local API Server models.
+
 ## Local API server
 
 Open **Local server**, choose an available port (default `1234`), press
-**Start server**, select an installed model, and press **Load model**. Copy the
-base URL, normally `http://127.0.0.1:1234/v1`, into an OpenAI-compatible client.
-**No API key is required.** If a client insists on a key field, use a placeholder
-such as `local`; LMengine does not validate it or contact OpenAI.
+**Start server**, select an installed model, configure any per-model load or
+default generation settings (including an optional default `system_prompt`), and
+press **Load model**. External API clients calling `/v1/chat/completions` use
+the loaded server context/hardware configuration and inherit omitted generation
+parameters from that model's saved server settings (while still allowing explicit
+per-request sampling overrides). Copy the base URL, normally `http://127.0.0.1:1234/v1`,
+into an OpenAI-compatible client. **No API key is required.** If a client
+insists on a key field, use a placeholder such as `local`; LMengine does not
+validate it or contact OpenAI.
 
 Supported endpoints:
 
@@ -268,14 +312,15 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest tests -q
 ```
 
-The latest full local run passed **126 tests and 24 subtests**. Tests cover
+The latest full local run passed **144 tests and 44 subtests**. Tests cover
 checkpoint handling, native/MLX comparisons, research adapters, downloads,
 chat serving, and local API lifecycle. Some tests require the corresponding
 source checkouts, builds, optional dependencies, and Apple GPU. Model-specific
 validation is described in the support documentation; no weights are bundled.
 
-Chats and drafts are saved in this browser's local storage. The web chat limits
-replies to 512 generated tokens. Switching models sends conversation text using
+Chats and drafts are saved in this browser's local storage. By default, web chat
+caps replies at 512 generated tokens unless adjusted in **Parameters** (`max_tokens`).
+Switching models sends conversation text using
 the destination tokenizer/template, and the chat keeps one worker resident.
 Memory readings describe runtime allocations and process RAM, not GGUF file size.
 

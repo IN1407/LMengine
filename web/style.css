@@ -60,6 +60,8 @@ main { min-width: 0; min-height: 0; display: flex; flex-direction: column; backg
 .slash { color: #aebbd1 }
 #chat-title { text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
 .model-select { display: flex; position: relative; align-items: center; max-width: 50%; height: 35px; padding: 0 10px; border: 1px solid #d5dfec; border-radius: 8px; background: white; gap: 8px }
+.topbar-actions { display: flex; align-items: center; gap: 10px; max-width: 68%; min-width: 0 }
+.topbar-actions .model-select { max-width: 100%; min-width: 0 }
 .model-select > svg:first-child { color: var(--blue); width: 16px }
 .model-select select { min-width: 0; max-width: 100%; appearance: none; border: 0; background: transparent; color: #243851; font-size: 12px; font-weight: 550; padding: 0 22px 0 0; height: 100% }
 .model-select .down { width: 13px; pointer-events: none; position: absolute; right: 8px; color: #62748e }
@@ -236,3 +238,18 @@ dialog input { background: #0a1523; color: #e6f2ff; border-color: #3b5570 }
   #scrim { background: #020710b8 }
   #close-sidebar { color: #c4d8ed }
 }
+
+.system-settings { margin:0 0 20px; border:1px solid #304c6c; border-radius:9px; padding:10px; color:#c7dcf7; font-size:12px }
+.system-settings summary { cursor:pointer; font-weight:600 }
+.system-badge { display:inline-block; margin-left:8px; padding:1px 7px; border-radius:999px; background:#142d48; border:1px solid #355c83; color:#9fd3ff; font-size:10px; font-weight:650; vertical-align:middle }
+.system-settings label { display:block; margin:12px 0 7px }
+.system-settings textarea { width:100%; box-sizing:border-box; resize:vertical; min-height:85px; background:#071423; border:1px solid #37567a; border-radius:6px; color:#e4f1ff; padding:9px; font:inherit }
+.system-settings p { font-size:11px; line-height:1.5; color:#9fb9d8; margin:7px 0 0 }
+.raw-button, #raw-dialog button { border:1px solid #355c83; border-radius:6px; background:#102a43; color:#b9ddff; padding:5px 10px; cursor:pointer }
+.raw-button { margin-left:12px; font-size:11px }
+#raw-dialog { width:min(900px,90vw); max-height:85vh; overflow:auto; padding:24px }
+.raw-header { display:flex; align-items:center; justify-content:space-between; gap:15px }
+.raw-header h2 { margin:0 }
+#raw-note { color:#adc4df; font-size:13px }
+#raw-dialog h3 { font-size:13px; margin:22px 0 8px }
+#raw-dialog pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#06111e; border:1px solid #253f5e; border-radius:8px; padding:15px; color:#c7e5ff; font-size:12px; line-height:1.55; max-height:40vh; overflow:auto }

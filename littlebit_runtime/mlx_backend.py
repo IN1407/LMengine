@@ -193,7 +193,7 @@ def load(path, tokenizer_path=None, *, tokenizer_config=None, return_config=Fals
     return (model, tokenizer, config) if return_config else (model, tokenizer)
 
 
-def _serve_configured_model(server, stack, model_path):
+def _serve_configured_model(server, stack, model_path, ctx_size=None):
     """Resolve API model IDs to the active checkpoint without unloading it."""
     model_id = Path(model_path).resolve().name
     aliases = {model_id, str(model_path), str(Path(model_path).resolve()), "default_model"}
@@ -205,6 +205,14 @@ def _serve_configured_model(server, stack, model_path):
             return super().load("default_model", adapter_path, draft_model_path)
 
     def list_models(handler):
+        if handler.response_generator.model_provider.tokenizer is None:
+            body = {"error": {"message": "Model is still loading"}}
+            payload = json.dumps(body).encode()
+            handler._set_completion_headers(503)
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+            return
         route = unquote(urlsplit(handler.path).path)
         entry = {"id": model_id, "object": "model", "created": handler.created}
         if route.rstrip("/") == "/v1/models":
@@ -213,14 +221,136 @@ def _serve_configured_model(server, stack, model_path):
             status, body = 200, entry
         else:
             status, body = 404, {"error": "Unknown model"}
+        payload = json.dumps(body).encode()
         handler._set_completion_headers(status)
+        handler.send_header("Content-Length", str(len(payload)))
         handler.end_headers()
-        handler.wfile.write(json.dumps(body).encode())
+        handler.wfile.write(payload)
 
     stack.callback(setattr, server, "ModelProvider", server.ModelProvider)
     stack.callback(setattr, server.APIHandler, "handle_models_request", server.APIHandler.handle_models_request)
     server.ModelProvider = Provider
     server.APIHandler.handle_models_request = list_models
+
+    # Capture the actual prompt IDs and sampled IDs on the request thread.
+    # This includes EOS and control tokens removed by MLX's display parser.
+    import threading
+    from .chat_format import raw_trace
+    from .parameters import truncate_messages
+    trace_state = threading.local()
+    original_generate = server.ResponseGenerator.generate
+    original_response = server.APIHandler.generate_response
+    original_handle_completion = server.APIHandler.handle_completion
+
+    def count_prompt_tokens(handler, messages):
+        import time
+        provider = handler.response_generator.model_provider
+        deadline = time.monotonic() + 60.0
+        while provider.tokenizer is None and time.monotonic() < deadline:
+            if not handler.response_generator.generation_available():
+                raise ValueError("Model worker stopped before tokenizer finished loading")
+            time.sleep(0.05)
+        tokenizer = provider.tokenizer
+        if tokenizer is None:
+            raise ValueError("Model tokenizer is still loading; retry shortly")
+        if getattr(tokenizer, "has_chat_template", bool(getattr(tokenizer, "chat_template", None))):
+            from jinja2 import TemplateError
+            cli_tpl = dict(getattr(provider.cli_args, "chat_template_args", None) or {})
+            req_tpl = handler.body.get("chat_template_kwargs")
+            if isinstance(req_tpl, dict):
+                cli_tpl.update(req_tpl)
+            try:
+                ids = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, **cli_tpl)
+            except TemplateError as error:
+                raise ValueError(f"The model's chat template rejected these messages: {error}") from error
+            return len(ids)
+        return len(tokenizer.encode(server.convert_chat(messages, None)))
+
+    def send_json_error(handler, status, message):
+        payload = json.dumps({"error": {"message": str(message)}}).encode()
+        handler._set_completion_headers(status)
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        handler.wfile.write(payload)
+
+    def guarded_handle_completion(handler, request, stop_words):
+        if getattr(request, "request_type", None) == "chat" and isinstance(getattr(request, "messages", None), list):
+            body = getattr(handler, "body", {}) or {}
+            max_input = body.get("max_input_tokens")
+            overflow = body.get("overflow_policy", "error")
+            if max_input is not None and (type(max_input) is not int or max_input < 1):
+                send_json_error(handler, 400, "max_input_tokens must be a positive integer")
+                return
+            if overflow not in ("error", "truncate"):
+                send_json_error(handler, 400, "overflow_policy must be 'error' or 'truncate'")
+                return
+            check_needed = max_input is not None or ctx_size is not None or overflow == "truncate"
+            if check_needed:
+                try:
+                    prompt_tokens = count_prompt_tokens(handler, request.messages)
+                    limit = None
+                    if overflow == "truncate":
+                        if max_input is not None and ctx_size is not None:
+                            limit = min(max_input, max(1, ctx_size - 1))
+                        elif max_input is not None:
+                            limit = max_input
+                        elif ctx_size is not None:
+                            raw_max = int(handler.max_tokens)
+                            reserve = (max(1, min(512, ctx_size // 4)) if raw_max >= ctx_size
+                                       else min(raw_max, max(1, ctx_size - 1)))
+                            limit = max(1, ctx_size - reserve)
+                        if limit is not None and prompt_tokens > limit:
+                            kept, _, prompt_tokens = truncate_messages(
+                                request.messages,
+                                lambda msgs: count_prompt_tokens(handler, msgs),
+                                limit,
+                            )
+                            request.messages = kept
+                    else:
+                        if max_input is not None and prompt_tokens > max_input:
+                            raise ValueError(
+                                f"Prompt uses {prompt_tokens} tokens, exceeding max_input_tokens ({max_input}). "
+                                f"Shorten the prompt or switch overflow_policy to 'truncate'."
+                            )
+                    if ctx_size is not None:
+                        if prompt_tokens >= ctx_size:
+                            raise ValueError(
+                                f"Prompt uses {prompt_tokens} tokens, reaching or exceeding context_length ({ctx_size})."
+                            )
+                        remaining = max(1, ctx_size - prompt_tokens)
+                        if handler.max_tokens > remaining:
+                            handler.max_tokens = remaining
+                except ValueError as error:
+                    send_json_error(handler, 400, error)
+                    return
+        return original_handle_completion(handler, request, stop_words)
+
+    def traced_generate(generator, *args, **kwargs):
+        trace_state.raw = None
+        ctx, responses = original_generate(generator, *args, **kwargs)
+        tokenizer = generator.model_provider.tokenizer
+        def tracked():
+            tokens = []
+            for response in responses:
+                tokens.append(response.token)
+                yield response
+            trace_state.raw = raw_trace(tokenizer, ctx.prompt, tokens)
+        return ctx, tracked()
+
+    def traced_response(handler, *args, **kwargs):
+        result = original_response(handler, *args, **kwargs)
+        finish = kwargs.get("finish_reason", args[1] if len(args) > 1 else None)
+        raw = getattr(trace_state, "raw", None)
+        if handler.body.get("include_raw") and finish is not None and raw is not None:
+            result["raw"] = raw
+        return result
+
+    stack.callback(setattr, server.ResponseGenerator, "generate", original_generate)
+    stack.callback(setattr, server.APIHandler, "generate_response", original_response)
+    stack.callback(setattr, server.APIHandler, "handle_completion", original_handle_completion)
+    server.ResponseGenerator.generate = traced_generate
+    server.APIHandler.generate_response = traced_response
+    server.APIHandler.handle_completion = guarded_handle_completion
 
 
 def _run_mlx_command(command, argv):
@@ -228,7 +358,10 @@ def _run_mlx_command(command, argv):
     module = importlib.import_module(f"mlx_lm.{command}")
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument("--tokenizer", help="Alternate tokenizer directory or Hugging Face ID")
+    options.add_argument("--ctx-size", type=int, help="Maximum total context tokens")
     args, forwarded = options.parse_known_args(argv)
+    if args.ctx_size is not None and args.ctx_size < 1:
+        options.error("--ctx-size must be a positive integer")
     model_option = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     model_option.add_argument("--model")
     model_option.add_argument("--draft-model")
@@ -251,7 +384,7 @@ def _run_mlx_command(command, argv):
         stack.callback(setattr, module, "load", original_load)
         stack.callback(setattr, sys, "argv", sys.argv)
         if command == "server" and paths.model:
-            _serve_configured_model(module, stack, paths.model)
+            _serve_configured_model(module, stack, paths.model, ctx_size=args.ctx_size)
         module.load = load_for_command
         sys.argv = [f"LMengine mlx-{command}", *forwarded]
         if any(flag in forwarded for flag in ("-h", "--help")):

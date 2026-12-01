@@ -1,0 +1,49 @@
+.params-open-btn { display:flex; align-items:center; gap:7px; padding:7px 11px; border:1px solid #2b4865; border-radius:8px; background:#102237; color:#cbe5ff; font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap }
+.params-open-btn:hover { background:#18324e; border-color:#4b96cd }
+.params-open-btn svg { width:14px; height:14px; color:#6cc8ff; flex:none }
+
+#params-dialog { width:min(820px,calc(100vw - 32px)); max-width:none; max-height:calc(100dvh - 32px); padding:0; overflow:auto; border:1px solid #304b66; border-radius:18px; background:#0b1523; color:#e6f2ff }
+#params-dialog::backdrop { background:#020710cb; backdrop-filter:blur(4px) }
+.params-header { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; padding:22px 26px; background:radial-gradient(ellipse at 20% 0%,#173859,#101e30 60%); border-bottom:1px solid #263d55 }
+.params-kicker { color:#79b9e2; font-size:11px; font-weight:700; letter-spacing:.12em }
+.params-header h2 { margin:6px 0 4px; font-size:24px; letter-spacing:-.03em }
+.params-header p { margin:0; color:#9db2c8; font-size:13px }
+.params-close { width:34px; height:34px; border:1px solid #38516a; border-radius:9px; background:#13273b; color:#c9def0; font-size:22px; line-height:1; cursor:pointer }
+.params-body { padding:18px 26px 26px }
+
+.params-editor { display:grid; gap:12px }
+.params-model-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px }
+.params-badge { font-size:12px; font-weight:600; color:#9fd3ff; background:#0f263e; border:1px solid #284b6b; border-radius:20px; padding:4px 10px }
+.params-dirty-badge { font-size:11px; font-weight:600; color:#f2c97d; background:#312614; border:1px solid #6b5226; border-radius:20px; padding:3px 9px }
+
+.params-preset-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:11px; border:1px solid #274059; border-radius:10px; background:#0c1b2c }
+.params-preset-bar select, .params-preset-bar input { width:auto; flex:1 1 150px; min-width:130px; padding:7px 9px; border:1px solid #38526c; border-radius:7px; background:#081422; color:#e6f2ff; font-size:12px }
+
+.params-status { padding:9px 12px; border-radius:8px; font-size:12px; border:1px solid #29594b; background:#112d28; color:#9cebd0 }
+.params-status.error { border-color:#805354; background:#372427; color:#ffd4d1 }
+
+.params-groups { display:grid; gap:10px }
+.param-group { border:1px solid #253d56; border-radius:10px; background:#0e1c2e; overflow:hidden }
+.param-group summary { cursor:pointer; padding:11px 14px; font-size:13px; font-weight:650; color:#cfe5fa; background:#112338; user-select:none }
+.param-group summary:hover { background:#162d47 }
+.params-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:12px; padding:14px }
+.param-field { display:flex; flex-direction:column; gap:5px }
+.param-field.param-wide { grid-column:1 / -1 }
+.param-label { font-size:12px; font-weight:600; color:#b8cee4 }
+.param-field input, .param-field select, .param-field textarea { width:100%; box-sizing:border-box; padding:8px 9px; border:1px solid #354f69; border-radius:7px; background:#071320; color:#e6f2ff; font:inherit; font-size:13px }
+.param-field textarea { resize:vertical; min-height:68px }
+.param-field input:disabled, .param-field select:disabled, .param-field textarea:disabled { opacity:.5 }
+.param-hint { font-size:11px; color:#829cb5; line-height:1.35 }
+
+.params-actions { display:flex; flex-wrap:wrap; align-items:center; gap:9px; padding-top:4px }
+.params-btn-primary, .params-btn-secondary, .params-btn-danger { padding:8px 13px; border-radius:8px; font-size:12px; font-weight:650; cursor:pointer }
+.params-btn-primary { border:1px solid #40a8ed; color:#fff; background:linear-gradient(120deg,#1374df,#168fe8) }
+.params-btn-secondary { border:1px solid #385571; color:#cde2f4; background:#172b40 }
+.params-btn-danger { border:1px solid #6e3d42; color:#ffb8b8; background:#2b181c }
+.params-btn-primary:disabled, .params-btn-secondary:disabled, .params-btn-danger:disabled { opacity:.45; cursor:default }
+
+@media (max-width:600px) {
+  .params-header { padding:18px }
+  .params-body { padding:14px }
+  .params-grid { grid-template-columns:1fr }
+}

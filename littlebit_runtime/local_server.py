@@ -7,6 +7,7 @@ import math
 import threading
 from urllib.parse import urlsplit
 
+from .parameters import GENERATION_KEYS, LOAD_KEYS, split_load_options, validate_params
 from .web import Engine, Handler, reject_json_constant
 
 
@@ -27,6 +28,8 @@ class APIEngine(Engine):
 
 
 class APIHandler(Handler):
+    _settings_scope = "server"
+
     def do_GET(self):
         if not self.loopback():
             return
@@ -60,9 +63,25 @@ class APIHandler(Handler):
             if body.get("model", model.id) != model.id:
                 return self.reply(404, {"error": {"message": "This model is not loaded. Use the ID from /v1/models."}})
             body["model"] = model.id
-            # Placement belongs to the panel, not to external API clients.
+            # Runtime placement and load config belong to the Local server panel, not external clients.
+            for key in LOAD_KEYS:
+                body.pop(key, None)
             body["use_ssd"] = worker.use_ssd
             body["ram_budget_gb"] = worker.ram_budget_gb
+            server_cfg = self.server.service.owner.settings.get_model_params("server", model.id)
+            if server_cfg:
+                sys_prompt = server_cfg.get("system_prompt")
+                msgs = body.get("messages")
+                if isinstance(sys_prompt, str) and sys_prompt.strip() and isinstance(msgs, list) and not any(
+                        isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+                    body["messages"] = [{"role": "system", "content": sys_prompt}] + list(msgs)
+                for key in GENERATION_KEYS - {"system_prompt"}:
+                    if key not in server_cfg:
+                        continue
+                    if key == "max_input_tokens" and isinstance(body.get("max_input_tokens"), int) and not isinstance(body.get("max_input_tokens"), bool) and body["max_input_tokens"] > 0:
+                        body["max_input_tokens"] = min(body["max_input_tokens"], server_cfg["max_input_tokens"])
+                    elif key not in body or body[key] is None:
+                        body[key] = server_cfg[key]
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
         self.chat_request(body)
@@ -79,6 +98,7 @@ class LocalServer:
         self.model_status = "unloaded"
         self.model_id = None
         self.error = None
+        self.loaded_params = {}
         self._control = threading.RLock()
         self._state = threading.RLock()
         self._epoch = 0
@@ -111,10 +131,14 @@ class LocalServer:
             result = {"running": running, "port": self.port,
                       "base_url": f"http://127.0.0.1:{self.port}/v1" if running else None,
                       "model_status": self.model_status, "model_id": self.model_id, "error": self.error,
+                      "loaded_params": dict(self.loaded_params),
                       "models": [model.describe() for model in self.owner.library.values()]}
         stats = (runtime or self.owner).status()
         result.update({"model_bytes": stats["model_bytes"] if runtime else None,
                        "rss_bytes": stats["rss_bytes"] if runtime else None,
+                       "default_ctx": stats.get("default_ctx", self.owner.ctx),
+                       "active_ctx": stats.get("active_ctx") if runtime else None,
+                       "active_load_options": stats.get("active_load_options", {}) if runtime else {},
                        "ssd_available": stats["ssd_available"],
                        "use_ssd": stats["ssd_active"] if runtime else False,
                        "ram_budget_gb": stats["ram_budget_gb"] if runtime else None})
@@ -139,28 +163,58 @@ class LocalServer:
             except Exception:
                 server.server_close()
                 raise
+            engine.settings = self.owner.settings
             engine.service = self
             server.engine, server.service = engine, self
             with self._state:
                 self.port = server.server_port
                 self.server, self.engine = server, engine
                 self.model_status, self.model_id, self.error = "unloaded", None, None
+                self.loaded_params = {}
             self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
             self.thread.start()
 
-    def load(self, model_id, use_ssd=False, ram_budget_gb=None):
+    def load(self, model_id, use_ssd=None, ram_budget_gb=None, params=None):
         if not isinstance(model_id, str) or model_id not in self.owner.library:
             raise ServerError("Select an available local model")
         model = self.owner.library[model_id]
         if not model.available:
             raise ServerError(model.reason or "This checkpoint is unavailable")
-        if type(use_ssd) is not bool:
+        existing_cfg = self.owner.settings.get_model_params("server", model_id)
+        if params is not None:
+            if not isinstance(params, dict):
+                raise ServerError("Expected a JSON object for params")
+            try:
+                validated_params = validate_params(params, allow_none=True)
+            except ValueError as error:
+                raise ServerError(str(error)) from error
+            candidate_cfg = dict(existing_cfg)
+            for key, val in validated_params.items():
+                if val is None:
+                    candidate_cfg.pop(key, None)
+                else:
+                    candidate_cfg[key] = val
+        else:
+            candidate_cfg = existing_cfg
+        effective_ssd = bool(candidate_cfg.get("use_ssd", False)) if use_ssd is None else use_ssd
+        if type(effective_ssd) is not bool:
             raise ServerError("SSD offload must be a boolean")
-        if use_ssd and not (model.ssd or {}).get("eligibleMoE"):
+        if (effective_ssd or candidate_cfg.get("use_ssd") is True) and not (model.ssd or {}).get("eligibleMoE"):
             raise ServerError("SSD offload requires a supported MoE GGUF model")
-        if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
-                not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
+        effective_budget = (candidate_cfg.get("ram_budget_gb") if (ram_budget_gb is None and effective_ssd)
+                            else ram_budget_gb)
+        if effective_budget is not None and (type(effective_budget) not in (int, float) or
+                not math.isfinite(effective_budget) or not 2 <= effective_budget <= 1024):
             raise ServerError("RAM budget must be between 2 and 1024 GiB")
+        if params is not None:
+            server_cfg = self.owner.settings.set_model_params("server", model_id, params, replace=False)
+        else:
+            server_cfg = existing_cfg
+        _, _, _, extra_load = split_load_options(server_cfg, self.owner.ctx)
+        select_load = {}
+        if "context_length" in server_cfg:
+            select_load["context_length"] = server_cfg["context_length"]
+        select_load.update(extra_load)
         with self._control:
             engine = self.engine
             if self.server is None:
@@ -172,15 +226,21 @@ class LocalServer:
                 epoch = self._epoch
                 self._cancel = cancelled = threading.Event()
                 self.model_id, self.model_status, self.error = model.id, "loading", None
+                self.loaded_params = dict(server_cfg)
                 engine.library = dict(self.owner.library)
 
             def load_worker():
                 error = None
                 try:
                     # Call the regular loader only from this explicit action.
-                    Engine.select(engine, model, use_ssd=use_ssd,
-                                  ram_budget_gb=ram_budget_gb if use_ssd else None,
-                                  cancelled=cancelled.is_set)
+                    if select_load:
+                        Engine.select(engine, model, use_ssd=effective_ssd,
+                                      ram_budget_gb=effective_budget if effective_ssd else None,
+                                      cancelled=cancelled.is_set, load_options=select_load)
+                    else:
+                        Engine.select(engine, model, use_ssd=effective_ssd,
+                                      ram_budget_gb=effective_budget if effective_ssd else None,
+                                      cancelled=cancelled.is_set)
                 except Exception as exc:
                     engine.stop()
                     error = str(exc)
@@ -199,6 +259,7 @@ class LocalServer:
                 self._epoch += 1
                 self._cancel.set()
                 self.model_status, self.model_id, self.error = "unloaded", None, None
+                self.loaded_params = {}
                 engine = self.engine
             if engine:
                 engine.stop()  # Interrupt an active generation or model load.

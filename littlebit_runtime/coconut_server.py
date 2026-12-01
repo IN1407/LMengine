@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 
-from .reference import ReferenceHandler, _validate_sampling
+from .parameters import normalize_stop_sequences, truncate_messages
+from .reference import ReferenceHandler, _apply_penalties, _match_stop_sequence, _validate_sampling
 
 
 def load(path: Path, device: str):
@@ -79,50 +80,115 @@ class CoconutEngine:
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) and
                 m.get("role") in {"user", "assistant", "system"} and isinstance(m.get("content"), str) for m in messages):
             raise ValueError("Expected text chat messages")
-        max_tokens = body.get("max_tokens", 128)
+        raw_max_tokens = body.get("max_tokens", 128)
+        if type(raw_max_tokens) is not int or (raw_max_tokens != -1 and raw_max_tokens < 1):
+            raise ValueError("max_tokens must be -1 or a positive integer")
         temperature, top_p = body.get("temperature", 0), body.get("top_p", 1)
-        _validate_sampling(max_tokens, temperature, top_p)
-        protocol = {"tools": [], "messages": [{"role": m["role"], "content": m["content"]} for m in messages]}
-        prompt = ("Predict the next assistant message as a JSON object.\n"
-                  + json.dumps(protocol, ensure_ascii=False, separators=(",", ":"))
-                  + "\nAssistant JSON:\n")
-        prefix = self.tokenizer.encode(prompt, add_special_tokens=True)
-        if len(prefix) + max_tokens + 1 > min(self.ctx, 57344):
-            raise ValueError(f"Prompt plus reply exceeds the {min(self.ctx, 57344)}-position context limit")
+        top_k = body.get("top_k", 0)
+        min_p = body.get("min_p", 0.)
+        repeat_penalty = body.get("repeat_penalty", 1.)
+        repeat_last_n = body.get("repeat_last_n", 64)
+        presence_penalty = body.get("presence_penalty", 0.)
+        frequency_penalty = body.get("frequency_penalty", 0.)
+        seed = body.get("seed")
+        stops = normalize_stop_sequences(body["stop"]) if body.get("stop") is not None else []
+        max_input = body.get("max_input_tokens")
+        if max_input is not None and (type(max_input) is not int or max_input < 1):
+            raise ValueError("max_input_tokens must be a positive integer")
+        overflow = body.get("overflow_policy", "error")
+        if overflow not in ("error", "truncate"):
+            raise ValueError("overflow_policy must be 'error' or 'truncate'")
+        probe_max = 1 if raw_max_tokens == -1 else raw_max_tokens
+        _validate_sampling(probe_max, temperature, top_p, top_k=top_k, min_p=min_p,
+                           repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
+                           presence_penalty=presence_penalty, frequency_penalty=frequency_penalty, seed=seed)
+
+        def encode_prompt(candidate_msgs):
+            protocol = {"tools": [], "messages": [{"role": m["role"], "content": m["content"]} for m in candidate_msgs]}
+            text = ("Predict the next assistant message as a JSON object.\n"
+                    + json.dumps(protocol, ensure_ascii=False, separators=(",", ":"))
+                    + "\nAssistant JSON:\n")
+            return self.tokenizer.encode(text, add_special_tokens=True)
+
+        ctx_cap = min(self.ctx, 57344)
+        if overflow == "truncate":
+            reserve = (raw_max_tokens if 0 < raw_max_tokens < ctx_cap - 1
+                       else max(1, min(512, ctx_cap // 4)))
+            ctx_limit = max(1, ctx_cap - 2) if raw_max_tokens == -1 else max(1, ctx_cap - reserve - 1)
+            limit = min(max_input, ctx_limit) if max_input is not None else ctx_limit
+            messages, _, _ = truncate_messages(messages, lambda m: len(encode_prompt(m)), limit)
+        prefix = encode_prompt(messages)
+        if overflow == "error" and max_input is not None and len(prefix) > max_input:
+            raise ValueError(
+                f"Prompt uses {len(prefix)} tokens, exceeding max_input_tokens ({max_input}). "
+                f"Shorten the prompt or switch overflow_policy to 'truncate'."
+            )
+        if raw_max_tokens == -1 or (overflow == "truncate" and len(prefix) + 1 < ctx_cap and len(prefix) + raw_max_tokens + 1 > ctx_cap):
+            max_tokens = max(1, ctx_cap - len(prefix) - 1)
+        else:
+            max_tokens = raw_max_tokens
+        if len(prefix) + 1 >= ctx_cap or len(prefix) + max_tokens + 1 > ctx_cap:
+            raise ValueError(f"Prompt plus reply exceeds the {ctx_cap}-position context limit")
         ids = torch.tensor([prefix], dtype=torch.long, device=self.device)
+        generator = torch.Generator(device=self.device).manual_seed(seed) if (seed is not None and seed >= 0 and temperature > 0) else None
+        history = list(prefix)
         start = time.perf_counter()
         first = None
         generated = []
+        decoded = ""
         emitted = ""
         finish = "length"
+        holdback = max((len(s) - 1 for s in stops), default=0)
         with torch.inference_mode():
             token_ids, embeds = self.model.prepare(ids, ids[:, :0], self.tokenizer.bos_token_id)
             for _ in range(max_tokens):
                 hidden = self.model.hidden(token_ids, embeds)[:, -1:, :]
                 scores = self.model.base.lm_head(hidden).float()[:, -1, :]
+                scores = _apply_penalties(scores, history, repeat_penalty, repeat_last_n,
+                                          presence_penalty, frequency_penalty)
                 if temperature == 0:
                     token = scores.argmax(-1, keepdim=True)
                 else:
-                    probs = torch.softmax(scores / temperature, -1)
+                    scaled = scores / temperature
+                    if 0 < top_k < scaled.shape[-1]:
+                        kth = torch.topk(scaled, top_k, dim=-1).values[..., -1:]
+                        scaled = scaled.masked_fill(scaled < kth, float("-inf"))
+                    probs = torch.softmax(scaled, -1)
+                    if min_p > 0:
+                        max_prob = probs.max(dim=-1, keepdim=True).values
+                        probs = probs.masked_fill(probs < min_p * max_prob, 0.0)
+                        probs = probs / probs.sum(dim=-1, keepdim=True)
                     if top_p < 1:
                         ordered, indices = probs.sort(descending=True)
                         excluded = ordered.cumsum(-1) - ordered >= top_p
-                        chosen = torch.multinomial(ordered.masked_fill(excluded, 0), 1)
+                        chosen = torch.multinomial(ordered.masked_fill(excluded, 0), 1, generator=generator)
                         token = indices.gather(-1, chosen)
                     else:
-                        token = torch.multinomial(probs, 1)
+                        token = torch.multinomial(probs, 1, generator=generator)
                 ident = int(token.item())
                 first = first or time.perf_counter()
                 generated.append(ident)
+                history.append(ident)
                 if ident == self.tokenizer.eos_token_id:
                     finish = "stop"
                 decoded = self.tokenizer.decode(generated, skip_special_tokens=True,
                                                 clean_up_tokenization_spaces=False)
+                stop_idx = _match_stop_sequence(decoded, stops) if stops else None
+                if stop_idx is not None:
+                    finish = "stop"
+                    decoded = decoded[:stop_idx]
                 stable = decoded.rstrip("\ufffd")
-                if not stable.startswith(emitted):
+                if stop_idx is None and holdback > 0 and ident != self.tokenizer.eos_token_id and len(stable) > holdback:
+                    emit_limit = len(stable) - holdback
+                elif stop_idx is None and holdback > 0 and ident != self.tokenizer.eos_token_id:
+                    emit_limit = len(emitted)
+                else:
+                    emit_limit = len(stable)
+                safe_prefix = stable[:max(len(emitted), emit_limit)]
+                if not safe_prefix.startswith(emitted):
                     raise ValueError("Tokenizer changed an already streamed prefix")
-                delta = stable[len(emitted):]
-                emitted = stable
+                delta = safe_prefix[len(emitted):]
+                emitted = safe_prefix
                 if delta:
                     yield {"choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
                 if finish == "stop":
@@ -132,7 +198,13 @@ class CoconutEngine:
         if decoded.startswith(emitted) and decoded != emitted:
             yield {"choices": [{"index": 0, "delta": {"content": decoded[len(emitted):]}, "finish_reason": None}]}
         count = len(generated)
-        yield {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        raw = {}
+        if body.get("include_raw"):
+            from .chat_format import raw_trace
+            trace = raw_trace(self.tokenizer, prefix, generated, protocol="MCPilot trained JSON protocol; one continuous latent slot after the prompt")
+            trace["latent_slots"] = 1
+            raw = {"raw": trace}
+        yield {**raw, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                "usage": {"prompt_tokens": len(prefix) + 1, "completion_tokens": count,
                          "total_tokens": len(prefix) + 1 + count},
                "timings": {"prompt_n": len(prefix) + 1, "predicted_n": count,

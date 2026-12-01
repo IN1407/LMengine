@@ -37,9 +37,16 @@ def load(path, device="cpu", *, architecture=None, trust_pickle=False, trust_rem
     return model, config, backend
 
 
-def encode_messages(tokenizer, messages):
+def encode_messages(tokenizer, messages, *, chat_template_kwargs=None):
     if getattr(tokenizer, "chat_template", None):
-        ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=False)
+        from jinja2 import TemplateError
+        try:
+            kwargs = dict(chat_template_kwargs) if isinstance(chat_template_kwargs, dict) else {}
+            ids = tokenizer.apply_chat_template(
+                messages, tokenize=True, add_generation_prompt=True, return_dict=False, **kwargs
+            )
+        except TemplateError as error:
+            raise ValueError(f"The model's chat template rejected these messages: {error}") from error
     else:
         # Base research checkpoints generally have no instruction template.
         text = "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
@@ -47,9 +54,11 @@ def encode_messages(tokenizer, messages):
     return ids
 
 
-def _validate_sampling(max_tokens, temperature, top_p):
-    if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
-        raise ValueError("max_tokens must be an integer between 1 and 4096")
+def _validate_sampling(max_tokens, temperature, top_p, *, top_k=0, min_p=0.,
+                       repeat_penalty=1., repeat_last_n=64,
+                       presence_penalty=0., frequency_penalty=0., seed=None):
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("max_tokens must be a positive integer")
     try:
         valid = (type(temperature) in (int, float) and type(top_p) in (int, float)
                  and math.isfinite(temperature) and temperature >= 0
@@ -58,36 +67,106 @@ def _validate_sampling(max_tokens, temperature, top_p):
         valid = False
     if not valid:
         raise ValueError("temperature must be nonnegative and 0 < top_p <= 1")
+    if type(top_k) is not int or top_k < 0:
+        raise ValueError("top_k must be a nonnegative integer")
+    if type(min_p) not in (int, float) or not math.isfinite(min_p) or not 0 <= min_p <= 1:
+        raise ValueError("min_p must be between 0 and 1")
+    if type(repeat_penalty) not in (int, float) or not math.isfinite(repeat_penalty) or repeat_penalty < 0:
+        raise ValueError("repeat_penalty must be a finite nonnegative number")
+    if type(repeat_last_n) is not int or repeat_last_n < -1:
+        raise ValueError("repeat_last_n must be at least -1")
+    for pname, pval in (("presence_penalty", presence_penalty), ("frequency_penalty", frequency_penalty)):
+        if type(pval) not in (int, float) or not math.isfinite(pval) or not -2 <= pval <= 2:
+            raise ValueError(f"{pname} must be between -2 and 2")
+    if seed is not None and (type(seed) is not int or seed < -1):
+        raise ValueError("seed must be -1 or a nonnegative integer")
 
 
-def stream_tokens(model, backend, input_ids, *, max_tokens=128, temperature=0., top_p=1., eos_token_ids=()):
+def _apply_penalties(logits, history_ids, repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty):
+    if repeat_last_n == 0 or not history_ids:
+        return logits
+    if repeat_penalty <= 0:
+        repeat_penalty = 1.0
+    if repeat_penalty == 1.0 and presence_penalty == 0.0 and frequency_penalty == 0.0:
+        return logits
+    window = history_ids if repeat_last_n < 0 else history_ids[-repeat_last_n:]
+    if not window:
+        return logits
+    import torch
+    logits = logits.clone()
+    counts = {}
+    for tid in window:
+        counts[tid] = counts.get(tid, 0) + 1
+    vocab_size = logits.shape[-1]
+    for tid, count in counts.items():
+        if not 0 <= tid < vocab_size:
+            continue
+        if repeat_penalty != 1.0:
+            score = logits[:, tid]
+            logits[:, tid] = torch.where(score < 0, score * repeat_penalty, score / repeat_penalty)
+        if presence_penalty != 0.0:
+            logits[:, tid] = logits[:, tid] - presence_penalty
+        if frequency_penalty != 0.0:
+            logits[:, tid] = logits[:, tid] - frequency_penalty * count
+    return logits
+
+
+def stream_tokens(model, backend, input_ids, *, max_tokens=128, temperature=0., top_p=1.,
+                  top_k=0, min_p=0., repeat_penalty=1., repeat_last_n=64,
+                  presence_penalty=0., frequency_penalty=0., seed=None, eos_token_ids=()):
     """Sample using a fresh sequence state on each invocation."""
     import torch
-    _validate_sampling(max_tokens, temperature, top_p)
+    _validate_sampling(max_tokens, temperature, top_p, top_k=top_k, min_p=min_p,
+                       repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
+                       presence_penalty=presence_penalty, frequency_penalty=frequency_penalty, seed=seed)
+    generator = None
+    if seed is not None and seed >= 0 and temperature > 0:
+        generator = torch.Generator(device=input_ids.device).manual_seed(seed)
+    history = [int(t) for t in input_ids[0].tolist()]
     with torch.inference_mode():
         scores, state = backend.forward_tokens(model, input_ids, state=None)
         for step in range(max_tokens):
             logits = scores[:, -1, :].float()
             if torch.isnan(logits).any() or torch.isposinf(logits).any() or not torch.isfinite(logits).any(dim=-1).all():
                 raise ValueError("Model returned invalid token scores")
+            logits = _apply_penalties(logits, history, repeat_penalty, repeat_last_n,
+                                      presence_penalty, frequency_penalty)
             if temperature == 0:
                 token = logits.argmax(-1, keepdim=True)
             else:
-                probs = torch.softmax(logits / temperature, -1)
+                scaled = logits / temperature
+                if 0 < top_k < scaled.shape[-1]:
+                    kth = torch.topk(scaled, top_k, dim=-1).values[..., -1:]
+                    scaled = scaled.masked_fill(scaled < kth, float("-inf"))
+                probs = torch.softmax(scaled, -1)
+                if min_p > 0:
+                    max_prob = probs.max(dim=-1, keepdim=True).values
+                    probs = probs.masked_fill(probs < min_p * max_prob, 0.0)
+                    probs = probs / probs.sum(dim=-1, keepdim=True)
                 if top_p < 1:
                     ordered, indices = probs.sort(descending=True)
                     exclude = ordered.cumsum(-1) - ordered >= top_p
                     ordered = ordered.masked_fill(exclude, 0)
-                    selected = torch.multinomial(ordered, 1)
+                    selected = torch.multinomial(ordered, 1, generator=generator)
                     token = indices.gather(-1, selected)
                 else:
-                    token = torch.multinomial(probs, 1)
+                    token = torch.multinomial(probs, 1, generator=generator)
             ident = int(token.item())
+            history.append(ident)
             yield ident
             if ident in eos_token_ids:
                 break
             if step + 1 < max_tokens:
                 scores, state = backend.forward_tokens(model, token, state=state)
+
+
+def _match_stop_sequence(text, stops):
+    earliest = None
+    for seq in stops:
+        idx = text.find(seq)
+        if idx != -1 and (earliest is None or idx < earliest):
+            earliest = idx
+    return earliest
 
 
 class ReferenceEngine:
@@ -97,46 +176,113 @@ class ReferenceEngine:
 
     def reply(self, body):
         import torch
+        from .parameters import normalize_stop_sequences, truncate_messages
         if body.get("model", self.name) != self.name:
             raise ValueError(f"Available model: {self.name}")
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) and
                 m.get("role") in {"user", "assistant", "system"} and isinstance(m.get("content"), str) for m in messages):
             raise ValueError("Expected text chat messages")
-        max_tokens = body.get("max_tokens", 512)
+        raw_max_tokens = body.get("max_tokens", 512)
+        if type(raw_max_tokens) is not int or (raw_max_tokens != -1 and raw_max_tokens < 1):
+            raise ValueError("max_tokens must be -1 or a positive integer")
         temperature, top_p = body.get("temperature", 0.), body.get("top_p", 1.)
-        _validate_sampling(max_tokens, temperature, top_p)
-        ids = encode_messages(self.tokenizer, messages)
-        if not ids or len(ids) + max_tokens > self.ctx:
+        top_k = body.get("top_k", 0)
+        min_p = body.get("min_p", 0.)
+        repeat_penalty = body.get("repeat_penalty", 1.)
+        repeat_last_n = body.get("repeat_last_n", 64)
+        presence_penalty = body.get("presence_penalty", 0.)
+        frequency_penalty = body.get("frequency_penalty", 0.)
+        seed = body.get("seed")
+        stops = normalize_stop_sequences(body["stop"]) if body.get("stop") is not None else []
+        tpl_kwargs = body.get("chat_template_kwargs")
+        if tpl_kwargs is not None and not isinstance(tpl_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be a JSON object")
+        max_input = body.get("max_input_tokens")
+        if max_input is not None and (type(max_input) is not int or max_input < 1):
+            raise ValueError("max_input_tokens must be a positive integer")
+        overflow = body.get("overflow_policy", "error")
+        if overflow not in ("error", "truncate"):
+            raise ValueError("overflow_policy must be 'error' or 'truncate'")
+        probe_max = 1 if raw_max_tokens == -1 else raw_max_tokens
+        _validate_sampling(probe_max, temperature, top_p, top_k=top_k, min_p=min_p,
+                           repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
+                           presence_penalty=presence_penalty, frequency_penalty=frequency_penalty, seed=seed)
+
+        def count_fn(msgs):
+            return len(encode_messages(self.tokenizer, msgs, chat_template_kwargs=tpl_kwargs))
+
+        if overflow == "truncate":
+            reserve = (raw_max_tokens if 0 < raw_max_tokens < self.ctx
+                       else max(1, min(512, self.ctx // 4)))
+            ctx_limit = max(1, self.ctx - 1) if raw_max_tokens == -1 else max(1, self.ctx - reserve)
+            limit = min(max_input, ctx_limit) if max_input is not None else ctx_limit
+            messages, _, _ = truncate_messages(messages, count_fn, limit)
+            ids = encode_messages(self.tokenizer, messages, chat_template_kwargs=tpl_kwargs)
+        else:
+            ids = encode_messages(self.tokenizer, messages, chat_template_kwargs=tpl_kwargs)
+            if max_input is not None and len(ids) > max_input:
+                raise ValueError(
+                    f"Prompt uses {len(ids)} tokens, exceeding max_input_tokens ({max_input}). "
+                    f"Shorten the prompt or switch overflow_policy to 'truncate'."
+                )
+        if not ids:
+            raise ValueError("Encoded prompt is empty")
+        if raw_max_tokens == -1 or (overflow == "truncate" and len(ids) < self.ctx and len(ids) + raw_max_tokens > self.ctx):
+            max_tokens = max(1, self.ctx - len(ids))
+        else:
+            max_tokens = raw_max_tokens
+        if len(ids) >= self.ctx or len(ids) + max_tokens > self.ctx:
             raise ValueError(f"Prompt plus reply exceeds the {self.ctx}-position context limit")
         tokens = torch.tensor([ids], dtype=torch.long, device=next(self.model.parameters()).device)
         eos = getattr(self.tokenizer, "eos_token_id", None)
         eos_ids = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
         generated, emitted, text, start, first = [], "", "", time.perf_counter(), None
         finish = "length"
+        holdback = max((len(s) - 1 for s in stops), default=0)
         for ident in stream_tokens(self.model, self.backend, tokens, max_tokens=max_tokens,
-                temperature=temperature, top_p=top_p, eos_token_ids=eos_ids):
+                temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+                repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
+                presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+                seed=seed, eos_token_ids=eos_ids):
             now = time.perf_counter()
             first = first or now
             generated.append(ident)
             if ident in eos_ids:
                 finish = "stop"
             text = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+            stop_idx = _match_stop_sequence(text, stops) if stops else None
+            if stop_idx is not None:
+                finish = "stop"
+                text = text[:stop_idx]
             # Tokenizers can hold an incomplete UTF-8 byte sequence at the tail.
             stable_text = text.rstrip("\ufffd")
-            if not stable_text.startswith(emitted):
+            if stop_idx is None and holdback > 0 and ident not in eos_ids and len(stable_text) > holdback:
+                emit_limit = len(stable_text) - holdback
+            elif stop_idx is None and holdback > 0 and ident not in eos_ids:
+                emit_limit = len(emitted)
+            else:
+                emit_limit = len(stable_text)
+            safe_prefix = stable_text[:max(len(emitted), emit_limit)]
+            if not safe_prefix.startswith(emitted):
                 raise ValueError("Tokenizer changed an already streamed prefix")
-            delta = stable_text[len(emitted):]
-            emitted = stable_text
+            delta = safe_prefix[len(emitted):]
+            emitted = safe_prefix
             if delta:
                 yield {"choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
+            if stop_idx is not None:
+                break
         # A truncated byte sequence cannot be completed after generation ends;
         # preserve the tokenizer's replacement character in the final output.
         if text.startswith(emitted) and text != emitted:
             yield {"choices": [{"index": 0, "delta": {"content": text[len(emitted):]}, "finish_reason": None}]}
         elapsed = time.perf_counter() - start
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(generated), "total_tokens": len(ids) + len(generated)}
-        yield {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
+        raw = {}
+        if body.get("include_raw"):
+            from .chat_format import raw_trace
+            raw = {"raw": raw_trace(self.tokenizer, ids, generated)}
+        yield {**raw, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
                "timings": {"prompt_n": len(ids), "predicted_n": len(generated),
                            "predicted_per_second": max(0, len(generated) - 1) / max(1e-9, time.perf_counter() - (first or start)),
                            "total_ms": elapsed * 1000}}
@@ -176,7 +322,7 @@ class ReferenceHandler(BaseHTTPRequestHandler):
             stream = body.get("stream", False)
             if not isinstance(stream, bool):
                 raise ValueError("stream must be a boolean")
-            content, usage = "", None
+            content, usage, raw = "", None, None
             for chunk in self.server.engine.reply(body):
                 if stream:
                     if not started:
@@ -190,13 +336,14 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                 else:
                     content += chunk["choices"][0]["delta"].get("content", "")
                     usage = chunk.get("usage", usage)
+                    raw = chunk.get("raw", raw)
                     finish = chunk["choices"][0]["finish_reason"]
             if stream:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             else:
                 self.json_reply(200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
-                                                  "finish_reason": finish}], "usage": usage})
+                                                  "finish_reason": finish}], "usage": usage, **({"raw": raw} if raw else {})})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (ValueError, TypeError, KeyError, RuntimeError) as error:
