@@ -59,6 +59,77 @@ def _logits(model, hidden):
     return model.lm_head(hidden)
 
 
+def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
+    """Share weights, never cache objects. Latent vectors advance all passes once."""
+    _check_model(model)
+    fresh = state is None
+    caches = [make_prompt_cache(model) for _ in range(plan.passes)] if fresh else state
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0 or batch_size < 1:
+        raise ValueError("Expected a nonempty batch of one sequence")
+    for start in range(0, input_ids.shape[1], batch_size):
+        ids = input_ids[:, start:start + batch_size]
+        hidden = None
+        for cache in caches:
+            hidden = _hidden(model, ids, cache, input_embeddings=hidden)
+        mx.eval(hidden)
+    if fresh:
+        dummy = mx.zeros((1, 1), dtype=input_ids.dtype)
+        for _ in range(plan.latent_steps):
+            hidden = hidden[:, -1:, :]
+            for cache in caches:
+                hidden = _hidden(model, dummy, cache, input_embeddings=hidden)
+            mx.eval(hidden)
+    scores = _logits(model, hidden[:, -1:, :])
+    mx.eval(scores)
+    return scores, caches
+
+
+def serve_modes(args, plan):
+    from mlx_lm.sample_utils import make_logits_processors, make_sampler
+    from . import mlx_backend
+    from .reference import ReferenceEngine, serve_engine
+
+    class MLXEngine(ReferenceEngine):
+        def generate(self, ids, *, max_tokens, temperature, top_p, top_k, min_p,
+                     repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty,
+                     seed, eos_token_ids):
+            if seed is not None and seed >= 0:
+                mx.random.seed(seed)
+            sampler = make_sampler(temp=temperature, top_p=top_p, min_p=min_p,
+                                   top_k=top_k if top_k < self.model.args.vocab_size else 0)
+            window = self.ctx if repeat_last_n == -1 else repeat_last_n
+            processors = make_logits_processors(
+                repetition_penalty=repeat_penalty if repeat_penalty not in (0, 1) else None,
+                presence_penalty=presence_penalty or None, frequency_penalty=frequency_penalty or None,
+                repetition_context_size=window, presence_context_size=window,
+                frequency_context_size=window) if window else []
+            history = list(ids)
+            cache = None
+            tokens = mx.array([history], dtype=mx.int32)
+            for _ in range(max_tokens):
+                scores, cache = recurrent_forward(self.model, tokens, self.plan, cache, args.prefill_step_size)
+                logits = scores[:, -1, :].astype(mx.float32)
+                if not mx.all(mx.isfinite(logits)).item():
+                    raise ValueError("Model returned invalid token scores")
+                for processor in processors:
+                    logits = processor(mx.array(history[-window:]), logits)
+                token = sampler(logits - mx.logsumexp(logits, axis=-1, keepdims=True))
+                ident = int(token.item())
+                yield ident
+                if ident in eos_token_ids:
+                    break
+                history.append(ident)
+                tokens = token.astype(mx.int32).reshape(1, 1)
+
+    model, tokenizer, config = mlx_backend.load(
+        args.model, tokenizer_config={"trust_remote_code":False, "local_files_only":True}, return_config=True)
+    _check_model(model)
+    native_ctx = config.get("max_position_embeddings") or config.get("n_positions") or args.ctx_size
+    engine = MLXEngine(model, None, tokenizer, args.alias or args.model.name, min(args.ctx_size, native_ctx))
+    engine.plan = plan
+    serve_engine(engine, args)
+
+
 def latent_forward(model, input_ids, steps, start_id=None, end_id=None):
     """Return ``(logits, cache, trace)`` after prompt and latent positions.
 

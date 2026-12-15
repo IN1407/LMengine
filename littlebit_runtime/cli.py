@@ -115,6 +115,16 @@ def build(argv):
                     "-DGGML_METAL=" + ("ON" if args.backend == "metal" else "OFF"), *extra],
                    check=True, env=env)
     subprocess.run([cmake, "--build", str(dest), "--config", "Release", "--parallel", str(args.jobs)], check=True, env=env)
+    if os.getenv("LMENGINE_DISABLE_RUST") != "1":
+        from littlebit_runtime import rust_build
+        if shutil.which("cargo", path=rust_build.build_env()["PATH"]):
+            try:
+                rust_build.build(args.backend)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                print(f"Native build succeeded. Optional Rust build failed ({exc}). "
+                      f"Retry with bin/lmengine build-rust --backend {args.backend}.", file=sys.stderr)
+        else:
+            print("Install Rust and run bin/lmengine build-rust for experimental GGUF inference.", file=sys.stderr)
 
 
 def native(command, argv):
@@ -141,7 +151,7 @@ def native(command, argv):
 
 
 def main(argv):
-    commands = ["setup", "build", "convert", "web", "latent", *ALIASES, "tool", "mlx-generate", "mlx-server",
+    commands = ["setup", "build", "build-rust", "convert", "web", "latent", *ALIASES, "tool", "mlx-generate", "mlx-server",
                 "reference-setup", "reference-run", "reference-server", "mlx-latent", "architectures",
                 "ssd-setup", "ssd-serve"]
     parser = argparse.ArgumentParser(prog="LMengine", description=__doc__, epilog=(
@@ -158,6 +168,9 @@ def main(argv):
         setup()
     elif command == "build":
         build(args)
+    elif command == "build-rust":
+        from littlebit_runtime.rust_build import main as rust_main
+        rust_main(args)
     elif command == "web":
         from littlebit_runtime.web import main as web_main
         web_main(args)

@@ -49,6 +49,15 @@ For web discovery, place compatible `config.json`, weights and tokenizer files u
 
 ## Latent reasoning
 
+In the workspace, select **Loop**, **Coconut**, or **Both** for Llama, Qwen2, Qwen3
+or GPT-2. These switches use ordinary embeddings without checkpoint-specific
+markers. Each loop pass gets an independent KV cache at the same positions.
+Coconut adds one or more continuous positions after the prompt. Both repeats
+the model on those positions as well. The separate Rust GGUF worker was checked
+on CPU and Metal against all four architectures, including Qwen2. For trained
+marker protocols use the commands below. See [the controls](../README.md#inference-modes)
+and [measured behavior](runtime-validation.md#combined-mode-example).
+
 The described vector feedback matches [Coconut](https://arxiv.org/abs/2412.06769): a final normalized hidden vector becomes the next input embedding, retaining the cache and advancing the position. Useful reasoning requires latent-trained weights. The loop on ordinary weights does not establish improved reasoning.
 
 The new `llama-latent` executable builds inside modified llama.cpp and uses CPU/Metal/CUDA through GGML. CUDA is untested. Native hidden states/logits match Transformers on tiny GPT-2, Llama and Qwen3 models, including marker positions and successive latent steps. Qwen2 shares the supported layout but has no dedicated native fixture. MLX tests cover all four families.

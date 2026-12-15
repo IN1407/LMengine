@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +24,11 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from . import betelgeuse, modes, runtime_core, packing
+from .folders import ModelFolders
+from .scheduler import Scheduler, SchedulingError
 from .parameters import (
-    ALL_PARAM_KEYS,
+    compact_params,
     LOAD_KEYS,
     SettingsStore,
     merge_chat_and_request,
@@ -39,7 +43,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/style.css": ("style.css", "text/css"), "/hub.js": ("hub.js", "text/javascript"),
           "/hub.css": ("hub.css", "text/css"), "/server.js": ("server.js", "text/javascript"),
           "/server.css": ("server.css", "text/css"), "/params.js": ("params.js", "text/javascript"),
-          "/params.css": ("params.css", "text/css")}
+          "/params.css": ("params.css", "text/css"), "/runtime.js": ("runtime.js", "text/javascript"),
+          "/runtime.css": ("runtime.css", "text/css")}
 
 
 class ClientInputError(ValueError):
@@ -60,9 +65,21 @@ class Model:
     available: bool = True
     reason: str | None = None
     native_context: int | None = None
+    architecture: str | None = None
+    littlebit: bool = False
 
     def describe(self):
-        return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": self.ssd,
+        reason = modes.unsupported_reason(self)
+        profiles = ["off"]
+        if self.available and self.id.startswith("gguf/"):
+            profiles.extend(["memory", "prefill", "repeat"])
+            if not betelgeuse.unavailable(self):
+                profiles.append("basinkv")
+        ssd = {k:v for k,v in self.ssd.items() if k != "path"} if self.ssd else self.ssd
+        return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": ssd,
+                "architecture":self.architecture, "modes":["off"] if reason else list(modes.MODES),
+                "mode_reason":reason, "littlebit":self.littlebit, "packing":packing.describe(self),
+                "optimizations": profiles,
                 "available": self.available, "reason": self.reason, "native_context": self.native_context}
 
 
@@ -76,7 +93,7 @@ def hub_manifest(path, directory):
                 data = json.loads(manifest.read_text())
                 if isinstance(data, dict):
                     return data
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 pass
         parent = parent.parent
     return {}
@@ -89,150 +106,106 @@ def checkpoint_name(path, directory):
     return str(name) + (f" · {quant}" if quant else "")
 
 
-def discover(directory, native_backend):
+@lru_cache(maxsize=256)
+def _gguf_info(path, inode, size, mtime_ns):
+    # Fingerprint the file rather than keeping a reader or a model-sized mmap open.
+    try:
+        from .ssd import metadata
+        ssd = metadata(path)
+    except (ValueError, OSError, ImportError, OverflowError):
+        ssd = {"eligibleMoE": False, "reason": "SSD capability metadata is unavailable"}
+    return ssd, ssd.get("context") or native_context_length(path)
+
+
+def discover(directory, native_backend, *, external=False):
+    """Classify candidates in a single walk. Never import code from a checkpoint."""
+    from .model_discovery import complete_weights, checkpoint_reason, causal_model_types
     directory = Path(directory).resolve()
+    if not directory.is_dir():
+        return {}
     library = {}
-    for path in sorted(directory.rglob("*.gguf")):
-        if any(part.startswith(".") for part in path.relative_to(directory).parts):
-            continue
-        shard = re.search(r"-(\d{5})-of-\d{5}\.gguf$", path.name)
-        if shard and shard[1] != "00001":
-            stem = path.name[:shard.start()]
-            suffix = shard.group(0).split("-of-", 1)[1]
-            siblings = sorted(path.parent.glob(f"{stem}-?????-of-{suffix}"))
-            if siblings and path != siblings[0]:
-                continue
-        if (not path.is_file() or
-                "mmproj" in path.name.lower() or path.name.lower().startswith("mtp-")):
-            continue
-        ident = "gguf/" + path.relative_to(directory).as_posix()
+    ggufs, configs, orphan_weights = runtime_core.scan(directory, link_files=not external)
+    for relative, complete in runtime_core.gguf_sets(ggufs):
+        path = directory / relative
+        reason = None if complete else "GGUF shard set is incomplete. Copy or download all shards."
         try:
-            from .ssd import metadata
-            ssd = metadata(path)
-        except (ValueError, OSError, ImportError):
-            ssd = {"eligibleMoE": False, "reason": "SSD capability metadata is unavailable"}
+            stat = path.stat()
+            ssd, context = _gguf_info(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            continue
         provenance = hub_manifest(path, directory)
         name = f"{provenance['repo_id'].rsplit('/', 1)[-1]} · {path.stem}" if isinstance(provenance.get("repo_id"), str) else path.stem
-        library[ident] = Model(ident, name, native_backend, path, ssd)
-    if platform.system() == "Darwin" and platform.machine() == "arm64" and importlib.util.find_spec("mlx_lm"):
-        for config in sorted(directory.rglob("config.json")):
-            path = config.parent
-            if any(part.startswith(".") for part in path.relative_to(directory).parts):
-                continue
-            # Legacy exports can omit littlebit_config.json while recording quant_mod in config.json.
-            try:
-                data = json.loads(config.read_text())
-                if not isinstance(data, dict):
-                    continue
-                is_littlebit = (path / "littlebit_config.json").is_file() or data.get("quant_mod") == "LittleBitLinear"
-                quant = data.get("quantization")
-                is_mlx = hub_manifest(path, directory).get("format") == "mlx" or (
-                    isinstance(quant, dict) and "bits" in quant and "group_size" in quant)
-            except (OSError, ValueError):
-                continue
-            has_weights = any((path / fn).is_file() for fn in ("model.safetensors", "model.safetensors.index.json",
-                              "pytorch_model.bin", "pytorch_model.bin.index.json", "model_state.pt"))
-            if (is_littlebit or is_mlx) and (has_weights or (is_mlx and any(path.glob("model-*.safetensors")))):
-                ident = "mlx/" + path.relative_to(directory).as_posix()
-                library[ident] = Model(ident, checkpoint_name(path, directory), "mlx", path)
-    # These explicit adapters use local reference implementations on CPU/CUDA.
-    for config in sorted(directory.rglob("config.json")):
-        path = config.parent
-        if any(part.startswith(".") for part in path.relative_to(directory).parts):
-            continue
-        try:
-            data = json.loads(config.read_text())
-            if not isinstance(data, dict):
-                continue
-            model_type = data.get("model_type")
-            if not isinstance(model_type, str):
-                continue
-            if "based.models." in json.dumps(data.get("mixer", {})):
-                model_type = "based"
-        except (OSError, ValueError):
-            continue
-        coconut = path / "coconut_config.json"
-        if model_type == "gemma4" and coconut.is_file() and (path / "coconut_gemma.py").is_file() and (path / "model.safetensors").is_file():
-            try:
-                settings = json.loads(coconut.read_text())
-            except (OSError, ValueError):
-                settings = {}
-            if isinstance(settings, dict) and settings.get("latent_steps") == 1 and settings.get("requires_custom_inference") is True:
-                ident = "coconut/" + path.relative_to(directory).as_posix()
-                device = "mps" if platform.system() == "Darwin" and platform.machine() == "arm64" else "cuda" if native_backend == "cuda" else "cpu"
-                library[ident] = Model(ident, checkpoint_name(path, directory), "coconut-" + device, path)
-            continue
-        if model_type in {"recurrent_gemma", "zamba2", "xlstm", "blt", "ttt", "based", "retnet",
-                          "hgrn2", "yoco", "stripedhyena", "megalodon", "ouro"} and any(
-                (path / fn).is_file() for fn in ("model.safetensors", "model.safetensors.index.json",
-                                               "pytorch_model.bin", "pytorch_model.bin.index.json")):
-            ident = "reference/" + path.relative_to(directory).as_posix()
-            backend = "torch-cuda" if native_backend == "cuda" else "torch-cpu"
-            library[ident] = Model(ident, checkpoint_name(path, directory), backend, path)
-    # Include ordinary HF checkpoints and report artifacts that cannot be loaded.
-    from .model_discovery import complete_weights, checkpoint_reason, causal_model_types
-    represented = {model.path for model in library.values()}
+        ident = "gguf/" + relative
+        library[ident] = Model(ident, name, native_backend, path, ssd, not reason, reason, context,
+                               ssd.get("architecture"), bool(ssd.get("littlebit")))
+
     apple = platform.system() == "Darwin" and platform.machine() == "arm64"
-    for config in sorted(directory.rglob("config.json")):
+    has_mlx = apple and importlib.util.find_spec("mlx_lm")
+    device = "cuda" if native_backend == "cuda" else "mps" if apple and native_backend == "metal" else "cpu"
+    for relative in configs:
+        config = directory / relative
         path = config.parent
-        if any(part.startswith(".") for part in path.relative_to(directory).parts):
-            continue
         reason = None
         try:
             data = json.loads(config.read_text())
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             data, reason = {}, f"Invalid config.json: {error}"
-        reason = reason or complete_weights(path, allow_unindexed="mlx/" + path.relative_to(directory).as_posix() in library)
-        custom = (path / "coconut_config.json").is_file()
+        kind = data.get("model_type")
+        if not isinstance(kind, str):
+            kind = None
+        if "based.models." in json.dumps(data.get("mixer", {})):
+            kind = "based"
         littlebit = (path / "littlebit_config.json").is_file() or data.get("quant_mod") == "LittleBitLinear"
         quant = data.get("quantization")
         mlx = hub_manifest(path, directory).get("format") == "mlx" or (
             isinstance(quant, dict) and "bits" in quant and "group_size" in quant)
-        if path in represented:
-            if reason:
-                for ident, model in list(library.items()):
-                    if model.path == path:
-                        library[ident] = Model(model.id, model.name, model.backend, path, model.ssd, False, reason)
-            continue
-        if custom:
-            reason = reason or "This custom Coconut checkpoint needs a compatible feedback adapter and coconut_gemma.py."
+        coconut = path / "coconut_config.json"
+        prefix, backend = "transformers", "hf-" + device
+        if external:
+            try:
+                if any(item.is_symlink() for item in path.iterdir() if not item.name.startswith(".")):
+                    reason = "Additional checkpoints need local files without symbolic links."
+            except OSError:
+                continue
+        reason = reason or complete_weights(path, allow_unindexed=bool(has_mlx and mlx), external=external)
+        if coconut.is_file():
+            if external:
+                reason = "Checkpoints that execute custom code are disabled in additional folders."
+            elif kind == "gemma4" and (path / "coconut_gemma.py").is_file() and (path / "model.safetensors").is_file():
+                try:
+                    settings = json.loads(coconut.read_text())
+                except (OSError, ValueError, RecursionError):
+                    settings = {}
+                if isinstance(settings, dict) and settings.get("latent_steps") == 1 and settings.get("requires_custom_inference") is True:
+                    prefix, backend = "coconut", "coconut-" + ("mps" if apple else device)
+            if prefix != "coconut":
+                reason = reason or "This custom Coconut checkpoint needs a compatible feedback adapter and coconut_gemma.py."
+        elif kind in {"recurrent_gemma", "zamba2", "xlstm", "blt", "ttt", "based", "retnet",
+                      "hgrn2", "yoco", "stripedhyena", "megalodon", "ouro"}:
+            prefix = "reference"
+            backend = "torch-cuda" if native_backend == "cuda" else "torch-cpu"
         elif mlx or littlebit:
-            reason = reason or "This checkpoint requires the Apple Silicon MLX backend. Install MLX or use a compatible GGUF export."
+            if has_mlx:
+                prefix, backend = "mlx", "mlx"
+            else:
+                reason = reason or "This checkpoint requires the Apple Silicon MLX backend. Install MLX or use a compatible GGUF export."
         else:
             reason = reason or checkpoint_reason(data, causal_model_types())
             if not reason and not any((path / name).is_file() for name in (
                     "model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json")):
                 reason = "Transformers needs standard HF weights or a shard index. Export this checkpoint to safetensors or GGUF."
-        ident = "transformers/" + path.relative_to(directory).as_posix()
-        device = "cuda" if native_backend == "cuda" else "mps" if apple and native_backend == "metal" else "cpu"
-        library[ident] = Model(ident, checkpoint_name(path, directory), "hf-" + device, path,
-                               available=reason is None, reason=reason)
-    for ident, model in list(library.items()):
-        if model.id.startswith("gguf/"):
-            match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", model.path.name)
-            if match:
-                total = int(match[2])
-                stem = model.path.name[:match.start()]
-                reason = None if 0 < total <= 99999 and all(
-                    model.path.with_name(f"{stem}-{i:05d}-of-{total:05d}.gguf").is_file()
-                    for i in range(1, total + 1)) else "GGUF shard set is incomplete. Copy or download all shards."
-                if reason:
-                    library[ident] = Model(model.id, model.name, model.backend, model.path, model.ssd, False, reason)
-    represented = {model.path for model in library.values()}
-    for weights in sorted(directory.rglob("model.safetensors")):
-        path = weights.parent
-        if path not in represented and not (path / "config.json").exists() and not any(
-                part.startswith(".") for part in path.relative_to(directory).parts):
+        ident = prefix + "/" + path.relative_to(directory).as_posix()
+        library[ident] = Model(ident, checkpoint_name(path, directory), backend, path,
+                               available=reason is None, reason=reason, architecture=kind, littlebit=littlebit,
+                               native_context=None if external and reason else native_context_length(path))
+    for relative in orphan_weights:
+        path = (directory / relative).parent
+        if not (path / "config.json").exists():
             ident = "transformers/" + path.relative_to(directory).as_posix()
             library[ident] = Model(ident, checkpoint_name(path, directory), "unavailable", path,
                                    available=False, reason="Missing config.json. Copy the model configuration and tokenizer files alongside the weights.")
-    for ident, model in list(library.items()):
-        library[ident] = Model(
-            model.id, model.name, model.backend, model.path, model.ssd,
-            model.available, model.reason, native_context_length(model.path),
-        )
     return library
 
 
@@ -271,8 +244,16 @@ class Worker:
         self.model = model
         self.ctx = ctx
         self.load_options = dict(load_options or {})
+        self.plan = modes.validate_load(model, self.load_options, use_ssd)
+        self.profile = self.load_options.get("optimization", "off")
+        self.effective = runtime_core.profile(self.profile, ctx, runtime_core.memory_mib() if self.profile != "off" else 0)
+        self.effective.update(self.load_options)
+        if self.profile != "off" and "ubatch_size" in self.effective and "ubatch_size" not in self.load_options:
+            self.effective["ubatch_size"] = min(self.effective["ubatch_size"], self.effective.get("batch_size", ctx))
         self.use_ssd, self.ram_budget_gb = use_ssd, ram_budget_gb
+        self.parallel = 1
         self.model_bytes = None
+        self.context_bytes = self.compute_bytes = None
         self.state = "loading"
         self.diagnostics = deque(maxlen=8)
         with socket.socket() as port:
@@ -283,6 +264,11 @@ class Worker:
             from .ssd import command_for_model
             command = command_for_model(model.path, host="127.0.0.1", port=self.port,
                                         budget_gb=ram_budget_gb, ctx=ctx, backend=model.backend)
+        elif model.backend == "mlx" and self.plan.mode != "off":
+            command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server",
+                       "--model", str(model.path), "--architecture", "mlx", "--alias", str(model.path),
+                       "--ctx-size", str(ctx), *self.plan.args(), *addr,
+                       "--prefill-step-size", str(self.effective.get("ubatch_size") or self.effective.get("batch_size") or 256)]
         elif model.backend == "mlx":
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "mlx-server",
                        "--model", str(model.path), "--ctx-size", str(ctx)]
@@ -299,40 +285,40 @@ class Worker:
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server", "--model", str(model.path),
                        "--architecture", "transformers", "--device", model.backend.removeprefix("hf-"),
                        "--alias", model.id, "--ctx-size", str(ctx), *addr]
+            if self.plan.mode != "off":
+                command += self.plan.args()
         elif model.backend.startswith("coconut-"):
             command = [sys.executable, "-m", "littlebit_runtime.coconut_server", "--model", str(model.path),
                        "--device", model.backend.removeprefix("coconut-"), "--alias", model.id, "--ctx-size", str(ctx), *addr]
+        elif self.plan.mode != "off":
+            from .cli import native_binary
+            binary = native_binary(model.backend, "lmengine-gguf", root=ROOT)
+            options = self.load_options
+            batch = min(options.get("batch_size", 128), options.get("ubatch_size", 128), ctx, 512)
+            self.effective.update(batch_size=batch, ubatch_size=batch)
+            command = [str(binary), "--model", str(model.path), "--alias", model.id, "--ctx-size", str(ctx),
+                       "--gpu-layers", "0" if model.backend == "cpu" else str(options.get("gpu_layers", "auto")),
+                       "--batch-size", str(batch), *self.plan.args(), *addr]
+            advanced = {key: options[key] for key in ("kv_offload", "flash_attn", "rope_freq_scale", "rope_freq_base", "load_mode")
+                        if key in options}
+            if advanced:
+                command += ["--load-options", json.dumps(advanced)]
+            if "threads" in options:
+                command += ["--threads", str(options["threads"])]
         else:
             from .cli import native_binary
-            binary = native_binary(model.backend, "llama-server", root=ROOT)
-            if not binary.is_file():
-                raise ValueError(f"Build the {model.backend} backend with bin/lmengine build --backend {model.backend}")
-            ngl = "0" if model.backend == "cpu" else str(self.load_options.get("gpu_layers", "auto"))
-            command = [str(binary), "-m", str(model.path), "--alias", model.id, "-c", str(ctx),
-                       "--parallel", "1", "-ngl", ngl]
-            if self.load_options.get("threads") is not None:
-                command += ["-t", str(self.load_options["threads"])]
-            if self.load_options.get("batch_size") is not None:
-                command += ["-b", str(self.load_options["batch_size"])]
-            if self.load_options.get("ubatch_size") is not None:
-                command += ["-ub", str(self.load_options["ubatch_size"])]
-            if self.load_options.get("flash_attn") is not None:
-                command += ["-fa", str(self.load_options["flash_attn"])]
-            if "kv_offload" in self.load_options:
-                command.append("-kvo" if self.load_options["kv_offload"] else "-nkvo")
-            if self.load_options.get("cache_type_k") is not None:
-                command += ["-ctk", str(self.load_options["cache_type_k"])]
-            if self.load_options.get("cache_type_v") is not None:
-                command += ["-ctv", str(self.load_options["cache_type_v"])]
-            if self.load_options.get("load_mode") is not None:
-                command += ["-lm", str(self.load_options["load_mode"])]
-            if self.load_options.get("rope_freq_base") is not None:
-                command += ["--rope-freq-base", str(self.load_options["rope_freq_base"])]
-            if self.load_options.get("rope_freq_scale") is not None:
-                command += ["--rope-freq-scale", str(self.load_options["rope_freq_scale"])]
-            if "ctx_shift" in self.load_options:
-                command.append("--context-shift" if self.load_options["ctx_shift"] else "--no-context-shift")
-            command += addr
+            if self.profile == "basinkv":
+                binary = betelgeuse.verify(model, self.load_options)
+                companion = ["--ple", str(betelgeuse.companion(model.path))]
+            else:
+                binary = native_binary(model.backend, "llama-server", root=ROOT)
+                if not binary.is_file():
+                    raise ValueError(f"Build the {model.backend} backend with bin/lmengine build --backend {model.backend}")
+                companion = []
+                self.parallel = 2
+            flags = runtime_core.native_flags(model.backend, self.effective)
+            command = [str(binary), "-m", str(model.path), *companion, "--alias", model.id,
+                       "-c", str(ctx), *flags, *addr]
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         env={**os.environ, "LITTLEBIT_REPORT_MEMORY": "1", "NO_COLOR": "1"},
                                         text=True, errors="replace", start_new_session=True)
@@ -345,6 +331,9 @@ class Worker:
                 reported = re.search(r"littlebit_model_bytes=(\d+)", line)
                 if reported:
                     self.model_bytes = int(reported[1])
+                    extra = re.search(r"context_bytes=(\d+) compute_bytes=(\d+)", line)
+                    if extra:
+                        self.context_bytes, self.compute_bytes = map(int, extra.groups())
 
     def ready(self, cancelled=None):
         deadline = time.monotonic() + (900 if self.use_ssd or self.model.backend.startswith("coconut-") else 180)
@@ -383,18 +372,100 @@ class Worker:
                 self.process.wait()
 
 
-class Engine:
-    def __init__(self, directory, backend, ctx):
-        self.directory, self.native_backend = Path(directory).resolve(), backend
-        self.library = discover(directory, backend)
+class WorkerSlot:
+    """One independently loadable worker and its lifecycle lock."""
+
+    def __init__(self, ctx):
         self.ctx = ctx
-        self.settings = SettingsStore(self.directory)
         self.worker = None
         self.lock = threading.Lock()
+        self._stop_lock = threading.Lock()
         self.closing = threading.Event()
+
+    def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None, load_options=None):
+        if not model.available:
+            raise ValueError(model.reason or "This checkpoint is unavailable")
+        if self.closing.is_set():
+            raise ValueError("The local chat server is stopping")
+        if cancelled is not None and cancelled():
+            raise ValueError("Request cancelled while loading the model")
+        effective_ctx, _, _, extra_load = split_load_options(load_options, self.ctx)
+        existing = self.worker
+        if existing and existing.model == model and existing.process.poll() is None:
+            existing_ctx = existing.ctx if isinstance(getattr(existing, "ctx", None), int) else self.ctx
+            existing_load = existing.load_options if isinstance(getattr(existing, "load_options", None), dict) else {}
+            if (existing.use_ssd == use_ssd and existing.ram_budget_gb == ram_budget_gb and
+                    existing_ctx == effective_ctx and existing_load == extra_load):
+                return existing
+        if extra_load:
+            modes.validate_load(model, {**extra_load, "context_length": effective_ctx}, use_ssd)
+        self.stop()
+        if extra_load:
+            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
+                                          ram_budget_gb=ram_budget_gb, load_options=extra_load)
+        else:
+            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
+                                          ram_budget_gb=ram_budget_gb)
+        try:
+            if self.closing.is_set():
+                raise ValueError("The local chat server is stopping")
+            worker.ready(cancelled=cancelled)
+        except Exception:
+            with self._stop_lock:
+                if self.worker is worker:
+                    worker.stop()
+                    worker.state = "error"
+            raise
+        return worker
+
+    def stop(self):
+        with self._stop_lock:
+            if self.worker:
+                self.worker.stop()
+                self.worker = None
+
+    def close(self):
+        self.closing.set()
+        self.stop()  # Interrupt a pending load or generation.
+        with self.lock:
+            self.stop()  # Catch a worker spawned during the first stop.
+
+    def worker_status(self):
+        worker = self.worker
+        alive = worker is not None and worker.process.poll() is None
+        state = worker.state if alive else ("error" if worker else "idle")
+        if alive and worker.model.backend == "mlx" and worker.model_bytes is None:
+            state = "loading"
+        active_ctx = worker.ctx if alive and isinstance(getattr(worker, "ctx", None), int) else (self.ctx if alive else None)
+        active_load = dict(worker.load_options) if alive and isinstance(getattr(worker, "load_options", None), dict) else {}
+        return {"active": worker.model.id if worker else None,
+                "status": state,
+                "default_ctx": self.ctx,
+                "active_ctx": active_ctx,
+                "active_load_options": active_load,
+                "inference": worker.plan.describe() if alive and isinstance(getattr(worker, "plan", None), modes.InferencePlan) else None,
+                "effective_options": worker.effective if alive and isinstance(getattr(worker, "effective", None), dict) else active_load,
+                "model_bytes": worker.model_bytes if alive else None,
+                "context_bytes": worker.context_bytes if alive and isinstance(getattr(worker, "context_bytes", None), int) else None,
+                "compute_bytes": worker.compute_bytes if alive and isinstance(getattr(worker, "compute_bytes", None), int) else None,
+                "rss_bytes": resident_tree_bytes(worker.process.pid) if alive and getattr(worker, "use_ssd", False) else
+                             resident_bytes(worker.process.pid) if alive else None,
+                "ssd_active": bool(alive and getattr(worker, "use_ssd", False)),
+                "ram_budget_gb": getattr(worker, "ram_budget_gb", None) if alive else None}
+
+
+class Engine(WorkerSlot):
+    def __init__(self, directory, backend, ctx):
+        self.directory, self.native_backend = Path(directory).resolve(), backend
+        self.folders = ModelFolders(self.directory)
+        self.library = self.folders.scan(discover, backend)
+        super().__init__(ctx)
+        self.scheduler = Scheduler(self, WorkerSlot(ctx))
+        self.packing = packing.PackingJobs(self)
+        self.settings = SettingsStore(self.directory)
         self.hub = None
         self._hub_lock = threading.Lock()
-        self._library_lock = threading.Lock()
+        self._library_lock = threading.RLock()
         self._scan_lock = threading.Lock()
         self._last_scan = time.monotonic()
         self.local_api = None
@@ -430,86 +501,45 @@ class Engine:
     def refresh_library(self, *_):
         if self.closing.is_set():
             return
-        fresh = discover(self.directory, self.native_backend)
         with self._library_lock:
+            fresh = self.folders.scan(discover, self.native_backend)
             if not self.closing.is_set():
                 self.library = fresh
 
-    def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None, load_options=None):
-        if not model.available:
-            raise ValueError(model.reason or "This checkpoint is unavailable")
-        if self.closing.is_set():
-            raise ValueError("The local chat server is stopping")
-        if cancelled is not None and cancelled():
-            raise ValueError("Request cancelled while loading the model")
-        effective_ctx, _, _, extra_load = split_load_options(load_options, self.ctx)
-        existing = self.worker
-        if existing and existing.model == model and existing.process.poll() is None:
-            existing_ctx = existing.ctx if isinstance(getattr(existing, "ctx", None), int) else self.ctx
-            existing_load = existing.load_options if isinstance(getattr(existing, "load_options", None), dict) else {}
-            if (existing.use_ssd == use_ssd and existing.ram_budget_gb == ram_budget_gb and
-                    existing_ctx == effective_ctx and existing_load == extra_load):
-                return existing
-        self.stop()
-        if extra_load:
-            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
-                                          ram_budget_gb=ram_budget_gb, load_options=extra_load)
-        else:
-            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
-                                          ram_budget_gb=ram_budget_gb)
-        try:
-            if self.closing.is_set():
-                raise ValueError("The local chat server is stopping")
-            worker.ready(cancelled=cancelled)
-        except Exception:
-            worker.stop()
-            worker.state = "error"
-            raise
-        return worker
-
-    def stop(self):
-        if self.worker:
-            self.worker.stop()
-            self.worker = None
+    def folder_status(self, change=None):
+        with self._library_lock:
+            focus = None
+            if change is not None:
+                focus = self.folders.change(change)
+                self.refresh_library()
+            return self.folders.describe(self.library, focus)
 
     def shutdown(self):
         self.closing.set()
+        self.packing.close()
         with self._api_lock:
             if self.local_api is not None:
                 self.local_api.stop()
         with self._hub_lock:
             if self.hub is not None:
                 self.hub.close()
-        self.stop()  # Interrupt a request waiting for the worker to become ready.
-        with self.lock:
-            self.stop()  # Catch a worker launched during the first stop.
+        for slot in self.scheduler.chat:
+            slot.close()
+
+    def ssd_available(self):
+        try:
+            from .ssd import available
+            return available(next((m.backend for m in self.library.values() if m.id.startswith("gguf/")), "auto"))
+        except (ImportError, OSError, ValueError):
+            return False
 
     def status(self):
         self.refresh_if_due()
-        worker = self.worker
-        alive = worker is not None and worker.process.poll() is None
-        state = worker.state if alive else ("error" if worker else "idle")
-        if alive and worker.model.backend == "mlx" and worker.model_bytes is None:
-            state = "loading"
-        try:
-            from .ssd import available
-            ssd_available = available(next((m.backend for m in self.library.values() if m.id.startswith("gguf/")), "auto"))
-        except (ImportError, OSError, ValueError):
-            ssd_available = False
-        active_ctx = worker.ctx if alive and isinstance(getattr(worker, "ctx", None), int) else (self.ctx if alive else None)
-        active_load = dict(worker.load_options) if alive and isinstance(getattr(worker, "load_options", None), dict) else {}
-        return {"models": [m.describe() for m in self.library.values()],
-                "active": worker.model.id if worker else None,
-                "status": state,
-                "default_ctx": self.ctx,
-                "active_ctx": active_ctx,
-                "active_load_options": active_load,
-                "model_bytes": worker.model_bytes if alive else None,
-                "rss_bytes": resident_tree_bytes(worker.process.pid) if alive and getattr(worker, "use_ssd", False) else
-                             resident_bytes(worker.process.pid) if alive else None,
-                "ssd_available": ssd_available,
-                "ssd_active": bool(alive and getattr(worker, "use_ssd", False)),
-                "ram_budget_gb": getattr(worker, "ram_budget_gb", None) if alive else None}
+        stats = [slot.worker_status() for slot in self.scheduler.chat]
+        return {**stats[0], "models": [m.describe() for m in self.library.values()],
+                "ssd_available": self.ssd_available(), "packing": self.packing.status(),
+                "workers": [row for row in stats if row["active"]],
+                "scheduler": self.scheduler.status()}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -533,7 +563,9 @@ class Handler(BaseHTTPRequestHandler):
                     params=body.get("params"),
                 )
             elif action == "unload":
-                service.unload()
+                if "model" in body and not isinstance(body["model"], str):
+                    raise ValueError("model must be a string")
+                service.unload(body.get("model"))
             else:
                 return self.reply(404, {"error": {"message": "Unknown server control"}})
             self.reply(202 if action == "load" else 200, service.status())
@@ -661,6 +693,9 @@ class Handler(BaseHTTPRequestHandler):
                 if raw_params.get("use_ssd") is True:
                     if not (engine.library[model_id].ssd or {}).get("eligibleMoE"):
                         raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
+                before = {} if body.get("replace") else engine.settings.get_model_params(scope, model_id)
+                candidate = compact_params({**before, **raw_params})
+                modes.validate_load(engine.library[model_id], candidate, candidate.get("use_ssd", False))
                 saved = engine.settings.set_model_params(
                     scope, model_id, raw_params, replace=bool(body.get("replace", False))
                 )
@@ -668,7 +703,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Unknown settings action")
             if body.get("apply") is True and scope == "chat" and model_id in engine.library:
                 model = engine.library[model_id]
-                if not engine.lock.acquire(blocking=False):
+                with engine.scheduler.changed:
+                    busy = any(slot.lock.locked() for slot in engine.scheduler.chat)
+                    acquired = not busy and engine.lock.acquire(blocking=False)
+                if not acquired:
                     return self.reply(409, {"error": {"message": "Another reply is in progress. Reload when it finishes."}})
                 try:
                     use_ssd = bool(saved.get("use_ssd", False))
@@ -713,6 +751,8 @@ class Handler(BaseHTTPRequestHandler):
                 if preset and preset["params"].get("use_ssd") is True:
                     if not (engine.library[model_id].ssd or {}).get("eligibleMoE"):
                         raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
+                if preset:
+                    modes.validate_load(engine.library[model_id], preset["params"], preset["params"].get("use_ssd", False))
                 applied = engine.settings.apply_preset(preset_id, scope, model_id)
                 return self.reply(200, {
                     "scope": scope, "model": model_id, "params": applied,
@@ -734,6 +774,10 @@ class Handler(BaseHTTPRequestHandler):
         path = route.path
         if path == "/api/models":
             self.reply(200, self.server.engine.status())
+        elif path == "/api/littlebit":
+            self.reply(200, self.server.engine.packing.status())
+        elif path == "/api/folders":
+            self.reply(200, self.server.engine.folder_status())
         elif path == "/api/settings":
             self.reply(200, self.server.engine.settings.snapshot())
         elif path == "/api/server":
@@ -751,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.loopback():
             return
-        if self.path in ("/api/hub/download", "/api/hub/cancel", "/api/settings",
+        if self.path in ("/api/littlebit", "/api/folders", "/api/hub/download", "/api/hub/cancel", "/api/settings",
                          "/api/presets", "/api/presets/apply", "/api/presets/delete") or self.path.startswith("/api/server/"):
             try:
                 body = self._read_json_body(65536, "Control request")
@@ -759,6 +803,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413, {"error": {"message": str(error)}})
             except (ValueError, TypeError):
                 return self.reply(400, {"error": {"message": "Expected a valid JSON request"}})
+            if self.path == "/api/littlebit":
+                try:
+                    if not isinstance(body, dict) or body.get("action", "start") not in ("start", "cancel"):
+                        raise ValueError("Choose start or cancel.")
+                    jobs = self.server.engine.packing
+                    job = jobs.cancel() if body.get("action") == "cancel" else jobs.start(body.get("model"))
+                    return self.reply(200, job)
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    return self.reply(400, {"error":{"message":str(exc)}})
+            if self.path == "/api/folders":
+                try:
+                    if not isinstance(body, dict):
+                        raise ValueError("Expected a folder action.")
+                    return self.reply(200, self.server.engine.folder_status(body))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return self.reply(400, {"error":{"message":str(exc)}})
             if self.path == "/api/settings":
                 return self.settings_request(body)
             if self.path == "/api/presets" or self.path.startswith("/api/presets/"):
@@ -777,17 +837,31 @@ class Handler(BaseHTTPRequestHandler):
         return self.chat_request(body)
 
     def native_trace(self, worker, event, *, streamed=False):
+        # On the final chunk (or a plain completion) expose the profile which
+        # actually ran, including when the caller did not request raw tokens.
+        profile = getattr(worker, "profile", "off")
+        finished = not streamed or event.get("usage") or any(c.get("finish_reason") for c in event.get("choices", []))
+        if finished and profile in ("memory", "prefill", "repeat", "basinkv"):
+            timings = event.get("timings") or {}
+            report = {"profile":profile, "prompt_cache_mib":worker.effective.get("cache_mib")}
+            if profile == "repeat":
+                drafted, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
+                report.update(method="ngram-mod", drafted=drafted, accepted=accepted,
+                              acceptance_rate=accepted / drafted if drafted else None)
+            event["optimization"] = report
         verbose = event.pop("__verbose", None)
         if isinstance(verbose, dict) and "prompt" in verbose:
             tokens = verbose.get("tokens", [])
             completion_tokens = ((event.get("usage") or {}).get("completion_tokens")) or 0
-            if not tokens and streamed and getattr(worker, "use_ssd", False) and completion_tokens > 0:
+            if not tokens and streamed and (getattr(worker, "use_ssd", False) or profile == "basinkv") and completion_tokens > 0:
                 event["raw"] = {
                     "prompt": verbose["prompt"],
                     "response": None,
                     "response_token_ids": [],
-                    "protocol": "llama-server-ssd-stream-unpatched",
-                    "note": "Streamed InferSSD mode does not expose generated token IDs; disable SSD offload or use non-streamed mode for full raw tokens.",
+                    "protocol": "bel-server-stream" if profile == "basinkv" else "llama-server-ssd-stream-unpatched",
+                    "note": ("This Betelgeuse worker did not report raw token IDs. Try a non-streamed request."
+                             if profile == "basinkv" else
+                             "Streamed InferSSD mode does not expose generated token IDs. Try a non-streamed request."),
                 }
                 return event
             conn = HTTPConnection("127.0.0.1", worker.port, timeout=30)
@@ -832,13 +906,13 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def chat_request(self, body):
+    def chat_request(self, body, *, target=None, loaded_worker=None):
         engine = self.server.engine
         scope = getattr(self, "_settings_scope", "chat")
         try:
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat request")
-            model = engine.library.get(body.get("model"))
+            model = loaded_worker.model if loaded_worker else engine.library.get(body.get("model"))
             if model is None:
                 raise ValueError("Select an available local model")
             if not model.available:
@@ -868,29 +942,55 @@ class Handler(BaseHTTPRequestHandler):
                     not isinstance(body["stream_options"].get("include_usage"), bool)):
                 raise ValueError("stream_options must contain a boolean include_usage")
             merged_params = merge_chat_and_request(saved, body)
+            if loaded_worker is None:
+                modes.validate_load(model, merged_params, use_ssd)
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
-        if not engine.lock.acquire(blocking=False):
-            return self.reply(409, {"error": {"message": "Another reply is in progress. Try again when it finishes."}})
+        try:
+            tokens = None
+            if target is not None and getattr(loaded_worker, "parallel", 1) > 1:
+                # Both bounds are enforced below. Without either bound the
+                # request runs alone, including unlimited generations.
+                max_input = merged_params.get("max_input_tokens")
+                max_output = merged_params.get("max_tokens", -1)
+                if max_input and max_output > 0:
+                    tokens = min(loaded_worker.ctx, max_input + max_output)
+            with engine.scheduler.schedule(model.id, self.disconnected, target=target, tokens=tokens) as slot:
+                if target is not None and (target.worker is not loaded_worker or
+                        target.closing.is_set() or loaded_worker.process.poll() is not None):
+                    raise SchedulingError("This model is no longer loaded.")
+                result = self._forward_chat(body, model, messages, merged_params, slot, loaded_worker,
+                                            use_ssd, ram_budget_gb)
+            # A client may reload or unload immediately after the response.
+            # Publish completion only after the scheduler releases the slot.
+            if result is True:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            elif result is not None:
+                self.reply(*result)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except SchedulingError as error:
+            if not self.disconnected():
+                self.reply(error.status, {"error": {"message": str(error)}})
 
+    def _forward_chat(self, body, model, messages, merged_params, slot, worker, use_ssd, ram_budget_gb):
         conn = None
         response = None
         started = False
         done = threading.Event()
         try:
-            _, _, _, extra_load = split_load_options(merged_params, engine.ctx)
-            select_load = {}
-            if "context_length" in merged_params:
-                select_load["context_length"] = merged_params["context_length"]
-            select_load.update(extra_load)
-            if select_load:
-                worker = engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
-                                       cancelled=self.disconnected, load_options=select_load)
-            else:
-                worker = engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb, cancelled=self.disconnected)
+            if worker is None:  # Only web chat may load a model on demand.
+                load = {k: v for k, v in merged_params.items() if k in LOAD_KEYS - {"use_ssd", "ram_budget_gb"}}
+                worker = slot.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
+                                     cancelled=self.disconnected, load_options=load)
             effective_ctx = merged_params.get("context_length") or (
-                worker.ctx if isinstance(getattr(worker, "ctx", None), int) else engine.ctx
+                worker.ctx if isinstance(getattr(worker, "ctx", None), int) else slot.ctx
             )
+            if isinstance(getattr(worker, "plan", None), modes.InferencePlan):
+                effective_ctx -= worker.plan.latent_steps
+                if effective_ctx <= 1:
+                    raise ClientInputError("Increase context length to fit the latent steps and prompt.")
             messages = [{"role": m["role"], "content": m["content"]} for m in messages]
             max_input = merged_params.get("max_input_tokens")
             overflow = merged_params.get("overflow_policy", "error")
@@ -924,7 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
                             f"Shorten the prompt or switch overflow_policy to 'truncate'."
                         )
 
-            backend_kind = ("mlx" if model.backend == "mlx"
+            plan = getattr(worker, "plan", None)
+            mlx_experimental = model.backend == "mlx" and isinstance(plan, modes.InferencePlan) and plan.mode != "off"
+            backend_kind = ("hf" if mlx_experimental else "mlx" if model.backend == "mlx"
                             else "torch" if model.backend.startswith("torch-")
                             else "hf" if model.backend.startswith("hf-")
                             else "coconut" if model.backend.startswith("coconut-")
@@ -943,34 +1045,33 @@ class Handler(BaseHTTPRequestHandler):
             if model.backend != "mlx":
                 payload["timings_per_token"] = True
             native_trace = body.get("include_raw") and model.id.startswith("gguf/")
+            report = native_trace or getattr(worker, "profile", None) in ("repeat", "memory", "prefill", "basinkv")
             if native_trace:
                 payload.update(verbose=True, return_tokens=True)
             conn = HTTPConnection("127.0.0.1", worker.port, timeout=300)
             conn.request("POST", self.path, json.dumps(payload), {"Content-Type": "application/json"})
-            if payload.get("stream") and conn.sock is not None:
+            if conn.sock is not None:
                 threading.Thread(target=self.watch_disconnect, args=(conn.sock, done), daemon=True).start()
             response = conn.getresponse()
             if response.status != HTTPStatus.OK or not payload.get("stream"):
                 data = response.read()
-                if response.status == HTTPStatus.OK and native_trace:
+                if response.status == HTTPStatus.OK and report:
                     data = self.native_trace(worker, json.loads(data), streamed=False)
-                return self.reply(response.status, data, "application/json")
+                return response.status, data, "application/json"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             started = True
-            completed = False
             for line in response:
-                if native_trace and line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+                if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
+                    return True
+                if report and line.startswith(b"data:"):
                     event = self.native_trace(worker, json.loads(line[5:]), streamed=True)
                     line = b"data: " + json.dumps(event).encode() + b"\n"
                 self.wfile.write(line)
                 self.wfile.flush()
-                if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
-                    completed = True
-            if not completed:
-                self.stream_error("The model stream ended before completion")
+            self.stream_error("The model stream ended before completion")
         except (BrokenPipeError, ConnectionResetError):
             pass
         except ClientInputError as error:
@@ -989,7 +1090,6 @@ class Handler(BaseHTTPRequestHandler):
                 response.close()
             if conn:
                 conn.close()
-            engine.lock.release()
 
 
 def main(argv):

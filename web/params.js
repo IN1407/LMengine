@@ -4,6 +4,17 @@
 
   const GROUPS = [
     {
+      id: 'runtime',
+      title: 'Inference & Optimization',
+      open: true,
+      fields: [
+        { key: 'inference_mode', label: 'Inference mode', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['loop', 'Loop'], ['coconut', 'Coconut'], ['both', 'Both']], reload: true, hint: 'Untrained experiments can produce repetition or blank replies. Each pass has its own KV cache.' },
+        { key: 'optimization', label: 'GGUF optimization', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['repeat', 'N-gram drafting'], ['prefill', 'Tuned prefill'], ['memory', 'Q8 KV cache'], ['basinkv', 'Betelgeuse BasinKV · CUDA']], reload: true, hint: 'Off by default. Drafting helps repeated text. Q8 KV may change output. Requires ordinary inference and SSD off.' },
+        { key: 'loop_passes', label: 'Loop passes', type: 'int', min: 2, max: 8, step: 1, reload: true, placeholder: '2', hint: '2–8 total passes at each position. More passes use more memory.' },
+        { key: 'latent_steps', label: 'Coconut steps', type: 'int', min: 1, max: 16, step: 1, reload: true, placeholder: '1', hint: '1–16 hidden positions before the first generated token.' },
+      ],
+    },
+    {
       id: 'context',
       title: 'Context & Token Limits',
       open: true,
@@ -237,13 +248,14 @@
         control.addEventListener('input', () => setDirty(true));
         control.addEventListener('change', () => setDirty(true));
         label.append(control);
+        let hint;
         if (field.hint) {
-          const hint = document.createElement('small');
+          hint = document.createElement('small');
           hint.className = 'param-hint';
           hint.textContent = field.hint;
           label.append(hint);
         }
-        inputs.set(field.key, { field, control });
+        inputs.set(field.key, { field, control, hint });
         grid.append(label);
       }
 
@@ -337,6 +349,9 @@
           if (key === 'max_tokens' && (n === 0 || n < -1)) {
             throw new Error('Max output tokens must be -1 or at least 1');
           }
+          if ((key === 'loop_passes' || key === 'latent_steps') && (n < field.min || n > field.max)) {
+            throw new Error(field.label + ' must be between ' + field.min + ' and ' + field.max);
+          }
           out[key] = n;
         } else if (field.type === 'float') {
           const n = Number(trimmed);
@@ -371,7 +386,21 @@
         ctxCtrl.placeholder = native ? `Default (Native: ${native.toLocaleString()})` : 'Default (4096)';
       }
       const disabled = !activeModel;
-      for (const { control } of inputs.values()) control.disabled = disabled;
+      for (const { field, control, hint } of inputs.values()) {
+        control.disabled = disabled;
+        if (field.key === 'optimization' || field.key === 'inference_mode') {
+          const isMode = field.key === 'inference_mode';
+          const allowed = isMode ? modelMeta?.modes : modelMeta?.optimizations;
+          for (const option of control.options || []) {
+            if (option.value === "basinkv") option.hidden = !allowed?.includes("basinkv");
+            option.disabled = Boolean(option.value && option.value !== 'off' && allowed && !allowed.includes(option.value));
+          }
+          if (hint) hint.textContent = !allowed || allowed.length > 1 ? field.hint :
+            isMode ? modelMeta.mode_reason || 'Unavailable for this model.' : 'Choose a native GGUF to use optimization profiles.';
+        } else if (field.key === 'loop_passes' || field.key === 'latent_steps') {
+          control.disabled = disabled || modelMeta?.modes?.length === 1;
+        }
+      }
       saveBtn.disabled = disabled;
       saveApplyBtn.disabled = disabled;
       resetBtn.disabled = disabled;

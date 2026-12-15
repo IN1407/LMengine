@@ -30,3 +30,14 @@
 .server-error { padding:12px; border:1px solid #805354; border-radius:9px; color:#ffd4d1; background:#372427; overflow-wrap:anywhere }
 #server-dialog pre { overflow:auto; padding:14px; border:1px solid #29455e; border-radius:8px; background:#071421; color:#b8dfff; font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere }
 @media (max-width:600px) { .server-header { padding:22px 18px }.server-body { padding:16px }.server-card { padding:15px }.server-row label { width:100% } }
+.server-body,.server-card { min-width:0 }
+.server-metrics,.server-heading { flex-wrap:wrap }
+#server-workers { display:grid; gap:8px; margin-bottom:18px }
+.server-worker { display:flex; align-items:center; gap:10px; background:#0a1929; border:1px solid #29455e; border-radius:9px; padding:10px }
+.server-worker.selected { border-color:#459ed7 }
+.server-worker-select { flex:1; min-width:0; background:transparent; border:none; text-align:left; color:#e2f1ff; padding:3px; overflow-wrap:anywhere }
+.server-worker-select strong,.server-worker-select span { display:block }
+.server-worker-select span { margin-top:5px; color:#a1bcd5; font-size:12px }
+.server-worker-select:hover strong { color:#6cc8ff }
+#server-scheduler { font-variant-numeric:tabular-nums }
+@media (max-width:600px) { .server-metrics { gap:16px } }

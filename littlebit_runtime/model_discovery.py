@@ -23,7 +23,7 @@ def checkpoint_reason(config, supported):
     return None
 
 
-def complete_weights(path, allow_unindexed=False):
+def complete_weights(path, allow_unindexed=False, *, external=False):
     """Return a diagnostic for missing weights or an incomplete HF shard index."""
     for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
         index = path / name
@@ -36,9 +36,10 @@ def complete_weights(path, allow_unindexed=False):
                 raise ValueError("Missing weight_map")
             files = set(mapping.values())
             if not all(isinstance(f, str) and not Path(f).is_absolute() and
-                       ".." not in Path(f).parts and (path / f).is_file() for f in files):
+                       ".." not in Path(f).parts and (path / f).is_file() and
+                       (not external or (path / f).resolve().is_relative_to(path)) for f in files):
                 return "Checkpoint shards are missing or the shard index contains invalid paths. Download the complete checkpoint."
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RuntimeError):
             return f"Invalid checkpoint shard index: {name}"
         return None
     if any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin", "model_state.pt")):

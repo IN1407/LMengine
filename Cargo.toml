@@ -1,0 +1,31 @@
+[package]
+name = "lmengine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+license = "Apache-2.0"
+build = "rust/build.rs"
+
+[lib]
+name = "lmengine_core"
+path = "rust/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "lmengine-gguf"
+path = "rust/worker.rs"
+required-features = ["gguf"]
+
+[features]
+python = ["dep:pyo3"]
+gguf = ["dep:cc", "dep:tiny_http"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pyo3 = { version = "0.27", optional = true, features = ["abi3-py310", "extension-module"] }
+tiny_http = { version = "0.12", optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }

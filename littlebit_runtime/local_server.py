@@ -7,8 +7,9 @@ import math
 import threading
 from urllib.parse import urlsplit
 
-from .parameters import GENERATION_KEYS, LOAD_KEYS, split_load_options, validate_params
-from .web import Engine, Handler, reject_json_constant
+from . import modes
+from .parameters import GENERATION_KEYS, LOAD_KEYS, validate_params
+from .web import Handler, WorkerSlot, reject_json_constant
 
 
 class ServerError(ValueError):
@@ -17,14 +18,22 @@ class ServerError(ValueError):
         self.status_code = status_code
 
 
-class APIEngine(Engine):
-    """Requests can use the explicitly loaded worker, never load another model."""
-    def select(self, model, **kwargs):
+class APISlot(WorkerSlot):
+    """An explicit model load. Unloading permanently invalidates its queue."""
+
+    def __init__(self, ctx, model):
+        super().__init__(ctx)
+        self.model = model
+        self.model_status = "loading"
+        self.error = None
+        self.loaded_params = {}
+
+    def check_ready(self):
         worker = self.worker
-        if (self.closing.is_set() or not self.service.ready() or worker is None or
-                worker.model != model or worker.process.poll() is not None):
-            raise ValueError("Load a model in the Local server panel first")
-        return worker
+        if self.model_status == "ready" and (worker is None or worker.process.poll() is not None):
+            self.model_status = "error"
+            self.error = "The model worker stopped. Load the model again."
+        return self.model_status == "ready"
 
 
 class APIHandler(Handler):
@@ -36,12 +45,12 @@ class APIHandler(Handler):
         service = self.server.service
         route = urlsplit(self.path).path
         if route == "/health":
-            return self.reply(200, {"status": "ok", "model_status": service.model_status})
+            return self.reply(200, service.health())
         if route == "/v1/models":
-            model = service.loaded_model()
             return self.reply(200, {"object": "list", "data": [
                 {"id": model.id, "object": "model", "created": 0, "owned_by": "lmengine"}
-            ] if model else []})
+                for model in service.loaded_models()
+            ]})
         self.reply(404, {"error": {"message": "Available endpoints: /v1/models and /v1/chat/completions"}})
 
     def do_POST(self):
@@ -56,12 +65,10 @@ class APIHandler(Handler):
             body = json.loads(self.rfile.read(size), parse_constant=reject_json_constant)
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat request")
-            worker = self.server.service.loaded_worker()
-            if worker is None:
-                return self.reply(503, {"error": {"message": "No model is ready. Load one in the Local server panel."}})
+            if "model" in body and not isinstance(body["model"], str):
+                raise ValueError("model must be a string")
+            slot, worker = self.server.service.resolve(body.get("model"), self.server)
             model = worker.model
-            if body.get("model", model.id) != model.id:
-                return self.reply(404, {"error": {"message": "This model is not loaded. Use the ID from /v1/models."}})
             body["model"] = model.id
             # Runtime placement and load config belong to the Local server panel, not external clients.
             for key in LOAD_KEYS:
@@ -82,66 +89,109 @@ class APIHandler(Handler):
                         body["max_input_tokens"] = min(body["max_input_tokens"], server_cfg["max_input_tokens"])
                     elif key not in body or body[key] is None:
                         body[key] = server_cfg[key]
+        except ServerError as error:
+            return self.reply(error.status_code, {"error": {"message": str(error)}})
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
-        self.chat_request(body)
+        self.chat_request(body, target=slot, loaded_worker=worker)
 
 
 class LocalServer:
-    """Own a separate listener and worker so chat cannot evict the API model."""
+    """Pin API workers independently of on-demand chat model switches."""
+    max_models = 2
+
     def __init__(self, owner):
         self.owner = owner
-        self.engine = None
-        self.server = None
-        self.thread = None
+        self.server = self.thread = self.engine = None
         self.port = 1234
-        self.model_status = "unloaded"
-        self.model_id = None
-        self.error = None
-        self.loaded_params = {}
+        self._slots = {}
         self._control = threading.RLock()
-        self._state = threading.RLock()
-        self._epoch = 0
-        self._cancel = threading.Event()
+        # Transitions between queued, running and unloading must be atomic.
+        self._state = owner.scheduler.changed
+
+    def slots(self):
+        with self._state:
+            return tuple(self._slots.values())
+
+    def loaded_models(self):
+        with self._state:
+            if self.server is None:
+                return []
+            return [slot.model for slot in self._slots.values() if slot.check_ready()]
 
     def ready(self):
-        with self._state:
-            return self.server is not None and self.model_status == "ready"
+        return bool(self.loaded_models())
 
-    def loaded_model(self):
-        worker = self.loaded_worker()
+    def loaded_worker(self, model_id=None):
+        with self._state:
+            ready = self.loaded_models()
+            if model_id is None and len(ready) == 1:
+                model_id = ready[0].id
+            return self._slots[model_id].worker if any(m.id == model_id for m in ready) else None
+
+    def loaded_model(self, model_id=None):
+        worker = self.loaded_worker(model_id)
         return worker.model if worker else None
 
-    def loaded_worker(self):
+    def resolve(self, model_id, listener):
         with self._state:
-            worker = self.engine.worker if self.engine else None
-            if self.ready() and worker and worker.process.poll() is None:
-                return worker
-            return None
+            if self.server is not listener:
+                raise ServerError("The local server stopped.", 503)
+            ready = self.loaded_models()
+            if not ready:
+                raise ServerError("No model is ready. Load one in the Local server panel.", 503)
+            if model_id is None:
+                if len(ready) != 1:
+                    raise ServerError("Multiple models are ready. Specify a model ID from /v1/models.")
+                model_id = ready[0].id
+            slot = self._slots.get(model_id)
+            if slot is None:
+                raise ServerError("This model is not loaded. Use the ID from /v1/models.", 404)
+            if not slot.check_ready():
+                raise ServerError("This model is not ready.", 503)
+            return slot, slot.worker
+
+    def health(self):
+        with self._state:
+            if self.ready():
+                state = "ready"
+            elif any(s.model_status == "loading" for s in self._slots.values()):
+                state = "loading"
+            else:
+                state = "error" if self._slots else "unloaded"
+            # Keep chat model IDs private to the workspace.
+            schedule = self.owner.scheduler.status()
+            return {"status": "ok", "model_status": state, "scheduler": {
+                "mode": schedule["mode"], "running": len(schedule["running"]),
+                "waiting": len(schedule["waiting"]),
+            }}
 
     def status(self):
         self.owner.refresh_if_due()
         with self._state:
-            runtime = self.engine
             running = self.server is not None
-            worker = runtime.worker if runtime else None
-            if self.model_status == "ready" and (worker is None or worker.process.poll() is not None):
-                self.model_status = "error"
-                self.error = "The model worker stopped. Load the model again."
+            slots = self.slots()
+            rows = []
+            for slot in slots:
+                slot.check_ready()
+                rows.append({"model_id": slot.model.id, "model_status": slot.model_status,
+                             "error": slot.error, "loaded_params": dict(slot.loaded_params)})
             result = {"running": running, "port": self.port,
                       "base_url": f"http://127.0.0.1:{self.port}/v1" if running else None,
-                      "model_status": self.model_status, "model_id": self.model_id, "error": self.error,
-                      "loaded_params": dict(self.loaded_params),
-                      "models": [model.describe() for model in self.owner.library.values()]}
-        stats = (runtime or self.owner).status()
-        result.update({"model_bytes": stats["model_bytes"] if runtime else None,
-                       "rss_bytes": stats["rss_bytes"] if runtime else None,
-                       "default_ctx": stats.get("default_ctx", self.owner.ctx),
-                       "active_ctx": stats.get("active_ctx") if runtime else None,
-                       "active_load_options": stats.get("active_load_options", {}) if runtime else {},
-                       "ssd_available": stats["ssd_available"],
-                       "use_ssd": stats["ssd_active"] if runtime else False,
-                       "ram_budget_gb": stats["ram_budget_gb"] if runtime else None})
+                      "models": [model.describe() for model in self.owner.library.values()],
+                      "workers": rows, "max_models": self.max_models,
+                      "scheduler": self.owner.scheduler.status()}
+        # Process memory probes can be slow. Never block dispatch on them.
+        for row, slot in zip(rows, slots):
+            stats = slot.worker_status()
+            row.update(stats, use_ssd=stats["ssd_active"])
+        # Keep the original single-model fields for existing clients.
+        result.update(rows[-1] if rows else {
+            "model_status": "unloaded", "model_id": None, "error": None, "loaded_params": {},
+            "model_bytes": None, "rss_bytes": None, "default_ctx": self.owner.ctx, "active_ctx": None,
+            "active_load_options": {}, "use_ssd": False, "ram_budget_gb": None,
+        })
+        result["ssd_available"] = self.owner.ssd_available()
         return result
 
     def start(self, port=1234):
@@ -158,26 +208,17 @@ class LocalServer:
                 server = ThreadingHTTPServer(("127.0.0.1", port), APIHandler)
             except OSError as error:
                 raise ServerError(f"Cannot listen on port {port}. Choose another available port.", 409) from error
-            try:
-                engine = APIEngine(self.owner.directory, self.owner.native_backend, self.owner.ctx)
-            except Exception:
-                server.server_close()
-                raise
-            engine.settings = self.owner.settings
-            engine.service = self
-            server.engine, server.service = engine, self
+            server.engine, server.service = self.owner, self
             with self._state:
                 self.port = server.server_port
-                self.server, self.engine = server, engine
-                self.model_status, self.model_id, self.error = "unloaded", None, None
-                self.loaded_params = {}
+                self.server = server
             self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, daemon=True)
             self.thread.start()
 
     def load(self, model_id, use_ssd=None, ram_budget_gb=None, params=None):
-        if not isinstance(model_id, str) or model_id not in self.owner.library:
+        model = self.owner.library.get(model_id) if isinstance(model_id, str) else None
+        if model is None:
             raise ServerError("Select an available local model")
-        model = self.owner.library[model_id]
         if not model.available:
             raise ServerError(model.reason or "This checkpoint is unavailable")
         existing_cfg = self.owner.settings.get_model_params("server", model_id)
@@ -201,82 +242,81 @@ class LocalServer:
             raise ServerError("SSD offload must be a boolean")
         if (effective_ssd or candidate_cfg.get("use_ssd") is True) and not (model.ssd or {}).get("eligibleMoE"):
             raise ServerError("SSD offload requires a supported MoE GGUF model")
+        try:
+            modes.validate_load(model, candidate_cfg, effective_ssd)
+        except ValueError as exc:
+            raise ServerError(str(exc)) from exc
         effective_budget = (candidate_cfg.get("ram_budget_gb") if (ram_budget_gb is None and effective_ssd)
                             else ram_budget_gb)
         if effective_budget is not None and (type(effective_budget) not in (int, float) or
                 not math.isfinite(effective_budget) or not 2 <= effective_budget <= 1024):
             raise ServerError("RAM budget must be between 2 and 1024 GiB")
-        if params is not None:
-            server_cfg = self.owner.settings.set_model_params("server", model_id, params, replace=False)
-        else:
-            server_cfg = existing_cfg
-        _, _, _, extra_load = split_load_options(server_cfg, self.owner.ctx)
-        select_load = {}
-        if "context_length" in server_cfg:
-            select_load["context_length"] = server_cfg["context_length"]
-        select_load.update(extra_load)
         with self._control:
-            engine = self.engine
-            if self.server is None:
-                raise ServerError("Start the local server first", 409)
-            if not engine.lock.acquire(blocking=False):
-                raise ServerError("The server model is busy. Finish the request or unload it first.", 409)
             with self._state:
-                self._epoch += 1
-                epoch = self._epoch
-                self._cancel = cancelled = threading.Event()
-                self.model_id, self.model_status, self.error = model.id, "loading", None
-                self.loaded_params = dict(server_cfg)
-                engine.library = dict(self.owner.library)
+                if self.server is None or self.owner.closing.is_set():
+                    raise ServerError("Start the local server first", 409)
+                slot = self._slots.get(model_id)
+                if slot and (slot.lock.locked() or self.owner.scheduler.busy(slot)):
+                    raise ServerError("This model is busy. Finish its requests or unload it first.", 409)
+                if not slot and len(self._slots) >= self.max_models:
+                    raise ServerError("Both model slots are in use. Unload a model first.", 409)
+                if params is not None:
+                    candidate_cfg = self.owner.settings.set_model_params("server", model_id, params, replace=False)
+                if slot is None:
+                    slot = APISlot(self.owner.ctx, model)
+                slot.lock.acquire()
+                slot.model, slot.model_status, slot.error = model, "loading", None
+                slot.loaded_params = candidate_cfg
+                self._slots.pop(model_id, None)
+                self._slots[model_id] = slot
+                self.engine = slot  # Legacy handle for single-model callers.
+                self.owner.scheduler.pinned.add(slot)
 
             def load_worker():
                 error = None
                 try:
-                    # Call the regular loader only from this explicit action.
-                    if select_load:
-                        Engine.select(engine, model, use_ssd=effective_ssd,
-                                      ram_budget_gb=effective_budget if effective_ssd else None,
-                                      cancelled=cancelled.is_set, load_options=select_load)
-                    else:
-                        Engine.select(engine, model, use_ssd=effective_ssd,
-                                      ram_budget_gb=effective_budget if effective_ssd else None,
-                                      cancelled=cancelled.is_set)
+                    slot.select(model, use_ssd=effective_ssd,
+                                ram_budget_gb=effective_budget if effective_ssd else None,
+                                cancelled=slot.closing.is_set, load_options=candidate_cfg)
                 except Exception as exc:
-                    engine.stop()
-                    error = str(exc)
+                    error = str(exc) or "Model load failed."
+                    slot.stop()
                 finally:
                     with self._state:
-                        if self._epoch == epoch:
-                            self.model_status = "error" if error else "ready"
-                            self.error = error
-                    engine.lock.release()
+                        if not slot.closing.is_set():
+                            slot.model_status = "error" if error else "ready"
+                            slot.error = error
+                        slot.lock.release()
+                        self._state.notify_all()
 
             threading.Thread(target=load_worker, daemon=True, name="api-model-loader").start()
 
-    def unload(self):
+    def unload(self, model_id=None):
         with self._control:
             with self._state:
-                self._epoch += 1
-                self._cancel.set()
-                self.model_status, self.model_id, self.error = "unloaded", None, None
-                self.loaded_params = {}
-                engine = self.engine
-            if engine:
-                engine.stop()  # Interrupt an active generation or model load.
-                with engine.lock:
-                    engine.stop()  # Catch a worker spawned during the first stop.
+                if model_id is None:
+                    removed = self.slots()
+                    self._slots.clear()
+                else:
+                    if not isinstance(model_id, str) or model_id not in self._slots:
+                        raise ServerError("Select a loaded model.", 404)
+                    removed = (self._slots.pop(model_id),)
+                for slot in removed:
+                    slot.closing.set()
+                    self.owner.scheduler.pinned.discard(slot)
+                if self._slots:
+                    self.engine = next(reversed(self._slots.values()))
+                self._state.notify_all()
+            for slot in removed:
+                slot.close()
 
     def stop(self):
         with self._control:
             with self._state:
-                server, engine = self.server, self.engine
-                self.server = None  # Reject requests before interrupting the worker.
+                server, self.server = self.server, None
             self.unload()
             if server:
                 server.shutdown()
                 server.server_close()
                 self.thread.join(timeout=2)
-            if engine:
-                engine.shutdown()
-            with self._state:
-                self.engine = None
+            self.engine = None

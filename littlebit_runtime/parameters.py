@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
 import os
@@ -12,6 +11,8 @@ import struct
 import threading
 import time
 
+from . import runtime_core
+
 CACHE_TYPES = ("f16", "bf16", "f32", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl", "f8_e4m3")
 FLASH_ATTN_VALUES = ("auto", "on", "off")
 LOAD_MODES = ("auto", "mmap", "mlock", "mmap+mlock", "none", "dio")
@@ -19,6 +20,7 @@ OVERFLOW_POLICIES = ("error", "truncate")
 GPU_LAYER_MODES = ("auto", "all", "max")
 
 LOAD_KEYS = frozenset({
+    "inference_mode", "loop_passes", "latent_steps", "optimization",
     "context_length",
     "gpu_layers",
     "threads",
@@ -98,7 +100,10 @@ def _is_int(value) -> bool:
 
 
 def _is_num(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _require_int(name: str, value, *, minimum: int | None = None, maximum: int | None = None) -> int:
@@ -155,17 +160,27 @@ def validate_param_value(key: str, value):
         raise ValueError(f"Unknown parameter: {key}")
     if value is None:
         return None
-    if key in ("context_length", "threads", "batch_size", "ubatch_size", "max_input_tokens"):
-        return _require_int(key, value, minimum=1)
+    if key == "inference_mode":
+        return _require_choice(key, value, ("off", "loop", "coconut", "both"))
+    if key == "loop_passes":
+        return _require_int(key, value, minimum=2, maximum=8)
+    if key == "latent_steps":
+        return _require_int(key, value, minimum=1, maximum=16)
+    if key == "optimization":
+        return _require_choice(key, value, ("off", "memory", "prefill", "repeat", "basinkv"))
+    if key == "threads":
+        return _require_int(key, value, minimum=1, maximum=1024)
+    if key in ("context_length", "batch_size", "ubatch_size", "max_input_tokens"):
+        return _require_int(key, value, minimum=1, maximum=2**31 - 1)
     if key == "gpu_layers":
         if isinstance(value, str):
             lowered = value.strip().lower()
             if lowered in GPU_LAYER_MODES:
                 return "auto" if lowered in ("all", "max") else lowered
             if lowered.isdigit():
-                return int(lowered)
+                return _require_int(key, int(lowered), maximum=2**31 - 1)
             raise ValueError("gpu_layers must be 'auto' or a nonnegative integer")
-        return _require_int(key, value, minimum=0)
+        return _require_int(key, value, minimum=0, maximum=2**31 - 1)
     if key == "flash_attn":
         if isinstance(value, bool):
             return "on" if value else "off"
@@ -191,7 +206,7 @@ def validate_param_value(key: str, value):
     if key == "max_tokens":
         if not _is_int(value) or (value != -1 and value < 1):
             raise ValueError("max_tokens must be -1 or a positive integer")
-        return int(value)
+        return _require_int(key, value, maximum=2**31 - 1)
     if key in ("n_keep", "repeat_last_n", "seed"):
         return _require_int(key, value, minimum=-1)
     if key in ("top_k", "dry_allowed_length", "dry_penalty_last_n"):
@@ -288,7 +303,7 @@ def native_context_length(path: Path) -> int | None:
             if cfg_path.is_file():
                 try:
                     data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError, RecursionError):
                     continue
                 if isinstance(data, dict):
                     for candidate in _extract_config_contexts(data):
@@ -298,7 +313,7 @@ def native_context_length(path: Path) -> int | None:
         if tok_cfg.is_file():
             try:
                 tok = json.loads(tok_cfg.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError, RecursionError):
                 tok = None
             if isinstance(tok, dict):
                 max_len = tok.get("model_max_length")
@@ -467,6 +482,12 @@ def truncate_messages(messages: list[dict], count_tokens, limit: int) -> tuple[l
 def translate_generation_payload(params: dict, *, backend: str, context_length: int | None = None,
                                  prompt_tokens: int | None = None) -> dict:
     """Translate normalized generation settings into backend-compatible chat completion fields."""
+    if runtime_core.native:
+        return runtime_core.native.generation(params, backend, context_length, prompt_tokens)
+    return _generation_python(params, backend, context_length, prompt_tokens)
+
+
+def _generation_python(params, backend, context_length, prompt_tokens):
     out = {}
     max_tokens = params.get("max_tokens")
     if max_tokens is not None:

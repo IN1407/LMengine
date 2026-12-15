@@ -18,7 +18,11 @@ components retain their own licenses, including Samsung LittleBit's
 - Streaming chat with saved conversations, rename/delete controls, and model switching during a conversation.
 - Sidebar token counts, generation speed, allocated model-weight memory, and inference-process RAM readings.
 - Hugging Face search, quantization/file choices, grouped split shards, progress, cancel, and resumable downloads.
-- A local server panel with start/stop, model load/unload, model IDs, and a copyable base URL.
+- Add local model folders and switch between **Off**, **Loop**, **Coconut**, and **Both** above the message box.
+- One-click LittleBit export or experimental initialization, with progress, cancellation and separate output files.
+- Two models on one local API port, independent streams in separate chats, and a live request queue.
+- Optional Rust inference workers, model discovery, scheduling and settings translation.
+- Opt-in GGUF profiles for verified n-gram drafting, prefill tuning and Q8 KV caching.
 - Native CPU/Metal execution and a CUDA build option; separate packed-weight MLX inference on supported Macs.
 - Optional InferSSD offload for supported routed-expert MoE GGUFs.
 - Additional research architecture adapters and experimental latent-vector feedback. See [support and validation limits](docs/architecture-support.md).
@@ -29,6 +33,7 @@ components retain their own licenses, including Samsung LittleBit's
 - [uv](https://docs.astral.sh/uv/) for the installation commands below.
 - Apple Silicon and Metal for MLX; NVIDIA hardware and a CUDA toolkit for CUDA builds.
 - OpenSSL development headers/libraries for HTTPS support in the native tools.
+- Optional stable Rust 1.83+ and Cargo for the native runtime extension and GGUF experimental modes.
 
 CUDA is implemented through GGML's CUDA backend but has not been compiled or
 tested on NVIDIA hardware in this project. CPU, Metal, and MLX paths have been
@@ -129,9 +134,8 @@ mkdir -p models
 ```
 
 Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Your model library starts
-empty. Open **Discover models** to download a compatible model, or copy your
-own model files into `models/` and restart the web command. No checkpoint is
-downloaded by the basic setup/build commands.
+empty. Use **Folders** to add a directory or **Discover models** to download a compatible model.
+The basic setup and build commands leave model selection to you.
 
 Setup fetches pinned LittleBit and llama.cpp source revisions and applies the
 patches in `patches/`. Existing conflicting source changes produce an error.
@@ -143,6 +147,80 @@ Build output goes to `build/<backend>/bin`. Extra CMake options follow `--`:
 
 Use `-DOPENSSL_ROOT_DIR=/path/to/openssl` after `--` if CMake cannot find your
 OpenSSL installation. `bin/littlebit` remains an alias for existing scripts.
+
+### Rust runtime
+
+When Cargo is available, the native build also attempts to install the Rust
+extension and worker. To add them to an existing build, match its backend and
+restart LMengine.
+
+```sh
+./bin/lmengine build-rust --backend metal
+./bin/lmengine-desktop --backend metal
+```
+
+Use `--backend cpu` or `--backend cuda` with the corresponding native build. The `--core-only` option
+builds just the extension for library scans, GGUF metadata, scheduling, memory
+profiles, sampler settings and Q1 packing. The GGUF worker uses the existing
+llama.cpp kernels through a narrow C++ bridge. PyTorch and MLX keep their native
+tensor operators. Ordinary inference remains available without Rust.
+
+For a compatibility run, start with `LMENGINE_DISABLE_RUST=1 ./bin/lmengine web`. This selects the
+Python policies and disables experimental GGUF modes. Set the mode to **Off**
+on any model previously saved with those modes. See [runtime validation](docs/runtime-validation.md).
+
+## Use a local folder
+
+1. Click **Folders**, paste a full path such as `~/Models` or `/Volumes/SSD/Models`, then click **Add folder**.
+2. Choose a model if several are found. You can also choose a single checkpoint directory.
+3. Pick an inference mode above the message box, or select **LittleBit** to make a separate GGUF. Send a message to load your selection.
+
+Additional folders are read-only sources. The primary model directory stores
+the folder list in `.lmengine-folders.json`, settings, downloads and packed copies.
+Removing a folder keeps its files and any already loaded API worker. A disconnected
+drive can be removed while offline. Re-adding the same folder keeps its saved
+model settings. Scans skip hidden directories and external symlinks. Checkpoints
+that require custom Coconut code are disabled in added folders.
+
+### Inference modes
+
+| Button | What runs | Defaults |
+| --- | --- | --- |
+| Off | Ordinary generation using the selected model's own backend | One normal forward pass |
+| Loop | Reuse the decoder weights at the same positions, with independent KV state for each pass | Two passes per position |
+| Coconut | Feed the final prompt hidden state into the decoder at the next position before sampling | One extra latent position |
+| Both | Apply Loop to the prompt, latent positions and generated text | Two passes and one extra latent position |
+
+Loop, Coconut and Both are **untrained experiments** on ordinary weights. A
+model can repeat punctuation, emit spaces or stop immediately. They use more
+compute. Each pass needs its own KV cache, and each latent step consumes one
+position in the context. Turn the mode **Off** for normal replies. The Raw view
+shows the generated token IDs. Latent positions have no printable token IDs.
+
+Supported experimental decoders are Llama, Qwen2, Qwen3 and GPT-2 on compatible
+GGUF, Transformers and MLX workers. Model-specific research and trained Coconut
+adapters keep their native behavior. These experiments require SSD offload and
+optimization profiles to be off. GGUF uses the default F16 KV cache without
+context shifting. MLX uses full-precision KV state. **Parameters** adjusts
+Loop passes (2–8) and Coconut steps (1–16). Chat and **Local server** save
+separate per-model settings. An external client cannot reconfigure a loaded worker.
+
+### Optimize a GGUF
+
+Choose **Off** for inference mode, turn off SSD offload, then use **Optimize**.
+All profiles start off. These are optional techniques adapted from the
+[Betelgeuse documentation](https://github.com/Betelgeuse-AI/Betelgeuse).
+
+| Choice | Behavior |
+| --- | --- |
+| N-gram drafting | Propose 2–8 tokens from matching eight-token sequences, then let the target model verify. Check accepted and drafted counts on the response. |
+| Tuned prefill | Choose logical and physical batch sizes using context length and installed RAM. Manual batch overrides take precedence. |
+| Q8 KV cache | Request Flash Attention with Q8 key/value caches and a prompt-cache cap of 128 MiB. Quantization can change the answer. |
+| BasinKV | Specialized opt-in external CUDA server for one supported hardware and checkpoint configuration. Local tests cover the launch checks only. Unavailable on CPU and Metal. |
+
+Drafting doubled decode speed on one repeated-text workload and slowed down
+others. See [paired measurements and tradeoffs](docs/optimization-results.md)
+and [BasinKV prerequisites](docs/runtime-validation.md#optional-betelgeuse-server).
 
 ## Download and select models
 
@@ -176,7 +254,7 @@ Downloading a checkpoint does not add support for an unsupported architecture.
 GGUF, MLX, LittleBit, and research checkpoints use different loaders. Research
 PyTorch adapters are not native GGUF or MLX ports.
 
-A local Gemma 4 checkpoint with `coconut_config.json` declaring one latent step,
+A trusted Gemma 4 checkpoint in the primary library with `coconut_config.json` declaring one latent step,
 `coconut_gemma.py`, and merged `model.safetensors` is discovered as a Coconut
 model. The worker uses that checkpoint's feedback code and JSON assistant-message
 protocol. It runs on Apple MPS, CUDA, or CPU; it does not use the GGUF or MLX
@@ -208,6 +286,7 @@ Native GGUF workers need the included `server-raw.patch` and a rebuilt
 Click **Parameters** in the chat topbar (or configure a model inside **Local
 server**) to set per-model overrides saved in `models/.lmengine-settings.json`:
 
+- **Inference** settings include `inference_mode`, `loop_passes`, `latent_steps` and `optimization`.
 - **Context & token limits**: `context_length` (shows native model context
   alongside active context), `max_input_tokens`, `overflow_policy` (`error` vs
   rolling `truncate` preserving system prompts and the latest message),
@@ -239,7 +318,8 @@ Supported endpoints:
 
 | Method | Endpoint | Behavior |
 | --- | --- | --- |
-| GET | `/v1/models` | Lists the explicitly loaded, ready model |
+| GET | `/v1/models` | Lists all explicitly loaded, ready API models |
+| GET | `/health` | Reports API readiness and scheduler activity |
 | POST | `/v1/chat/completions` | Text chat with ordinary JSON or streaming replies |
 
 ```sh
@@ -251,14 +331,58 @@ curl http://127.0.0.1:1234/v1/chat/completions \
 ```
 
 The listener binds only to `127.0.0.1` and starts disabled on each app restart.
-Unload releases model memory; Stop also closes the port. Both interrupt a
-pending load or generation. API and chat have separate workers, so keeping
-both loaded uses additional RAM. Responses, embeddings, image input, and tool
-calling are not implemented by this chat endpoint.
+Responses, embeddings, image input, and tool calling are not implemented by
+this chat endpoint.
+
+### Running two models
+
+In **Local server**, select another installed model and press **Load second
+model**. Both stay available on the same port. Send the exact `model` ID from
+`/v1/models` with each request. Omitting it works only when one model is ready.
+Select a worker to see its settings and memory use. **Unload** cancels only
+that model's work. **Stop server** releases both API workers and closes the port.
+
+In web chat, start a reply, open **New conversation**, choose another model
+and send a message. Both replies can stream at once. The stop button affects
+the current conversation. Chat releases its temporary second worker when that
+reply finishes. API workers stay separate from chat, so each loaded copy needs
+memory for its weights and context.
+
+LMengine switches to **Multi-model** automatically when two distinct models
+are active and returns to single-model scheduling when one remains. The
+[vLLM-inspired scheduler](https://github.com/vllm-project/vllm/tree/main/vllm/v1/core/sched)
+uses the installed backends without requiring vLLM. It runs up to two workers
+at a time across chat and the API. Requests wait in arrival order for their
+worker while other models can make progress. Up to 16 requests can wait.
+A full queue returns HTTP 429 and a five-minute queue timeout returns HTTP 503.
+
+In multi-model mode, native GGUF API workers can continuously batch two
+requests within one shared KV cache. Set positive `max_input_tokens` and
+`max_tokens` in server settings or on each request. For example, two requests
+limited to 1,536 input and 512 output tokens each fit a 4,096-token context.
+Requests without both limits get the worker to themselves. Chat, InferSSD,
+MLX, experimental GGUF, BasinKV and Python workers run one request per worker. Different models always
+use separate weights and KV caches.
 
 ## LittleBit and native tools
 
-After obtaining a compatible local LittleBit checkpoint and its tokenizer:
+Choose **LittleBit** beside the inference modes to create a separate GGUF in
+the primary library's `LittleBit/` subdirectory. The action depends on the source.
+
+- **Export LittleBit** preserves a supported checkpoint's existing trained factors.
+- **LittleBit** on a single Llama, Qwen2 or Qwen3 GGUF or dense Hugging Face
+  safetensors checkpoint initializes two scaled binary low-rank terms per
+  supported projection. The second approximates the residual. The result is
+  **untrained** and can lose substantial quality. This action does no fine-tuning.
+- **LittleBit ✓** means the selected GGUF already contains packed factors.
+
+The offline subprocess uses temporary storage and can be cancelled. A completed
+copy is selected automatically if the original chat and model are still active.
+Repeating the action reuses an intact copy with the same source fingerprint.
+Keep space for staging and the output. Select the original in the model menu
+to switch back. Loop, Coconut and Both work on supported packed GGUFs too.
+
+For command-line export of an existing LittleBit checkpoint and tokenizer:
 
 ```sh
 ./bin/lmengine convert /path/to/checkpoint --outtype f16 -o models/my-model.gguf
@@ -312,16 +436,15 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m pytest tests -q
 ```
 
-The latest full local run passed **144 tests and 44 subtests**. Tests cover
-checkpoint handling, native/MLX comparisons, research adapters, downloads,
-chat serving, and local API lifecycle. Some tests require the corresponding
-source checkouts, builds, optional dependencies, and Apple GPU. Model-specific
-validation is described in the support documentation; no weights are bundled.
+See [runtime validation](docs/runtime-validation.md) for exact test results,
+Rust and compatibility commands, CPU and Metal numerical checks, and live
+browser and API tests. Some tests require the corresponding source checkouts,
+builds, optional dependencies and Apple GPU. No weights are bundled.
 
 Chats and drafts are saved in this browser's local storage. By default, web chat
 caps replies at 512 generated tokens unless adjusted in **Parameters** (`max_tokens`).
-Switching models sends conversation text using
-the destination tokenizer/template, and the chat keeps one worker resident.
+Switching models sends conversation text using the new model's tokenizer and
+template. Sequential chat keeps one worker resident.
 Memory readings describe runtime allocations and process RAM, not GGUF file size.
 
 ## License and credits

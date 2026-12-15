@@ -13,6 +13,23 @@ or checkpoint can be used commercially.
 
 ## Runtime and reference sources
 
+The optional Rust build resolves [PyO3](https://github.com/PyO3/pyo3),
+[Serde](https://github.com/serde-rs/serde), [serde_json](https://github.com/serde-rs/json),
+[tiny_http](https://github.com/tiny-http/tiny-http) and
+[cc](https://github.com/rust-lang/cc-rs) through [Cargo.lock](Cargo.lock).
+These direct dependencies offer MIT or Apache-2.0 terms. Run
+`cargo metadata --locked --all-features --format-version 1` to inspect
+the resolved dependency versions and license fields.
+
+LMengine implements its own scheduler informed by
+[vLLM's scheduling design](https://github.com/vllm-project/vllm/tree/main/vllm/v1/core/sched).
+The ordinary GGUF profiles use the pinned llama.cpp engine and draw on
+[Betelgeuse n-gram drafting](https://github.com/Betelgeuse-AI/Betelgeuse/blob/main/docs/ngram-mod.md).
+The optional external server recipe follows the
+[Betelgeuse Qwen4 profile](https://github.com/Betelgeuse-AI/Betelgeuse/blob/main/docs/betelgeuse-512k.md).
+Neither project is vendored. The latent adapter follows the
+[Coconut paper](https://arxiv.org/abs/2412.06769).
+
 | Project / authors | Use in LMengine | Upstream license |
 | --- | --- | --- |
 | [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) — Banseok Lee and collaborators | LittleBit/LittleBit-2 training and checkpoint-format reference; optional pinned checkout | [CC BY-NC 4.0](docs/licenses/LittleBit.txt); noncommercial conditions remain applicable to that source and derived material |

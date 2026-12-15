@@ -129,3 +129,34 @@ def test_gpt2_latent_step_adds_position_embedding():
     mx.eval(expected, actual)
     np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
     assert len(trace) == 1
+
+
+@pytest.mark.parametrize("model_type", ["llama", "qwen2", "qwen3", "gpt2"])
+@pytest.mark.parametrize("mode,passes,steps", [("off",1,0),("loop",2,0),("coconut",1,2),("both",2,2)])
+def test_recurrent_chunking_and_cache_isolation(model_type, mode, passes, steps):
+    from littlebit_runtime.modes import InferencePlan
+    from littlebit_runtime.mlx_latent import recurrent_forward, _hidden, _logits
+    model = make_model(model_type)
+    plan = InferencePlan(mode, passes, steps)
+    ids = mx.array([[3, 4, 5, 1]], dtype=mx.int32)
+    logits, cache = recurrent_forward(model, ids, plan, batch_size=2)
+    initial = np.array(logits)
+    assert len({id(c[0]) for c in cache}) == passes
+    embed = model.model.wte if model_type == "gpt2" else model.model.embed_tokens
+    # Independent replay from position zero, without any persisted KV state.
+    sequence = embed(ids)
+    for i in range(steps+2):
+        hidden = sequence
+        for _ in range(passes):
+            hidden = _hidden(model, mx.zeros(hidden.shape[:2], dtype=ids.dtype), None, hidden)
+        if i >= steps:
+            np.testing.assert_allclose(np.array(logits), np.array(_logits(model, hidden[:, -1:])), atol=2e-5)
+            assert [c[0].offset for c in cache] == [4+i]*passes
+        if i < steps:
+            sequence = mx.concatenate([sequence, hidden[:, -1:]], axis=1)
+        elif i == steps:
+            more = mx.array([[7]], dtype=mx.int32)
+            sequence = mx.concatenate([sequence, embed(more)], axis=1)
+            logits, cache = recurrent_forward(model, more, plan, state=cache)
+    new, _ = recurrent_forward(model, ids, plan)
+    np.testing.assert_allclose(initial, np.array(new), atol=2e-5)

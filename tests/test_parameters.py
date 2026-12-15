@@ -278,6 +278,9 @@ class WorkerCommandAndReloadTests(unittest.TestCase):
                     "ctx_shift": False,
                 })
                 cmd1 = commands[-1]
+                self.assertEqual(cmd1[cmd1.index("--parallel") + 1], "2")
+                self.assertIn("--kv-unified", cmd1)
+                self.assertIn("--cont-batching", cmd1)
                 for flag in ("-c", "1024", "-ngl", "16", "-t", "4", "-b", "512", "-ub", "128",
                              "-fa", "on", "-nkvo", "-ctk", "q8_0", "-ctv", "q4_0", "-lm", "mlock",
                              "--rope-freq-base", "50000.0", "--rope-freq-scale", "0.5", "--no-context-shift"):
@@ -694,6 +697,7 @@ const serverState = {
   settings: { version: 1, chat_models: {}, server_models: {}, presets: {}, defaults: {} },
   apiServer: {
     running: true, port: 1234, base_url: 'http://127.0.0.1:1234/v1',
+    max_models: 2, workers: [], scheduler: {mode:'single', running:[], waiting:[]},
     model_status: 'unloaded', model_id: null, error: null, loaded_params: {},
     ssd_available: true, active_ctx: null, model_bytes: null, rss_bytes: null,
     models: [
@@ -762,6 +766,11 @@ const fetchMock = async (url, opts = {}) => {
     return makeJsonRes({ deleted: body.preset_id, settings: serverState.settings });
   }
   if (url === '/api/server' && !opts.method) return makeJsonRes(serverState.apiServer);
+  if (url === '/api/server/unload') {
+    serverState.apiServer.workers = serverState.apiServer.workers.filter(w => w.model_id !== body.model);
+    serverState.apiServer.scheduler.mode = 'single';
+    return makeJsonRes(serverState.apiServer);
+  }
   if (url === '/api/server/load') {
     serverState.serverLoads.push(body);
     if (body.params) {
@@ -773,6 +782,8 @@ const fetchMock = async (url, opts = {}) => {
     }
     serverState.apiServer.model_status = 'loading';
     serverState.apiServer.model_id = body.model;
+    serverState.apiServer.workers.push({ model_id:body.model, model_status:'ready', active_ctx:body.params.context_length });
+    if (serverState.apiServer.workers.length === 2) serverState.apiServer.scheduler.mode = 'multi';
     return makeJsonRes(serverState.apiServer, 202);
   }
   if (url === '/v1/chat/completions') {
@@ -1008,6 +1019,49 @@ function findButton(root, text) {
   assert.strictEqual(srvPresetInput.placeholder, 'Preset name…');
   await findButton(srvMount, 'Reset to defaults').dispatch('click');
   assert.strictEqual(serverState.settings.server_models.m1, undefined);
+
+  // Selecting another model keeps the first worker accessible. Unload is scoped to its row.
+  node('server-model').value = 'm2';
+  await node('server-model').dispatch('change');
+  assert.strictEqual(node('server-load').textContent, 'Load second model');
+  assert.strictEqual(node('server-load').disabled, false);
+  await node('server-load').dispatch('click');
+  assert.strictEqual(node('server-workers').children.length, 2);
+  assert.ok(node('server-scheduler').textContent.includes('Multi-model'));
+  await node('server-workers').children[0].children[0].dispatch('click');
+  assert.strictEqual(node('server-model-id').textContent, 'm1');
+  assert.ok(node('server-example').textContent.includes('"model":"m1"'));
+  await node('server-workers').children[0].children[1].dispatch('click');
+  assert.deepStrictEqual(serverState.apiServer.workers.map(w => w.model_id), ['m2']);
+  assert.ok(node('server-scheduler').textContent.includes('Single model'));
+
+  // Hold both requests open. Stopping the current conversation must not abort its neighbor.
+  const pending = [];
+  context.fetch = (url, opts) => {
+    if (url !== '/v1/chat/completions') return fetchMock(url, opts);
+    return new Promise((resolve, reject) => {
+      pending.push({signal:opts.signal, finish:() => resolve(fetchMock(url, opts))});
+      opts.signal.addEventListener('abort', () => reject(new Error('Stopped')));
+    });
+  };
+  node('prompt').value = 'First stream';
+  const first = vm.runInContext('send()', context);
+  await node('new-chat').onclick();
+  node('models').value = 'm2';
+  await node('models').dispatch('change');
+  node('prompt').value = 'Second stream';
+  await node('prompt').dispatch('input');
+  assert.strictEqual(node('send').disabled, false);
+  const second = vm.runInContext('send()', context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(pending.length, 2);
+  await vm.runInContext('send()', context);
+  await second;
+  assert.ok(pending[1].signal.aborted);
+  assert.ok(!pending[0].signal.aborted);
+  pending[0].finish();
+  await first;
+  assert.strictEqual(vm.runInContext('running.size', context), 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
             res = subprocess.run([node, "-e", js_probe], capture_output=True, text=True)

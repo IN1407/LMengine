@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -30,6 +31,8 @@ _PROFILES = {
 
 
 def _field(reader, key):
+    if isinstance(reader, dict):
+        return reader.get(key)
     field = reader.get_field(key)
     return None if field is None else field.contents()
 
@@ -41,14 +44,18 @@ def metadata(modelpath):
     which this pinned InferSSD release has a profile. The engine still verifies
     all model shards, tensors and resources when it launches.
     """
-    from gguf import GGUFReader
+    from . import runtime_core
 
     path = Path(modelpath).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != ".gguf":
         raise ValueError("InferSSD requires a local GGUF model file")
     try:
-        reader = GGUFReader(path)
-    except (OSError, ValueError, IndexError) as error:
+        if runtime_core.native:
+            reader = json.loads(runtime_core.native.gguf_header(path))
+        else:
+            from gguf import GGUFReader
+            reader = GGUFReader(path)
+    except (OSError, ValueError, IndexError, KeyError, OverflowError, RecursionError, struct.error) as error:
         raise ValueError(f"Cannot read GGUF metadata from {path}: {error}") from error
     architecture = _field(reader, "general.architecture")
     if not isinstance(architecture, str) or not architecture:
@@ -66,7 +73,14 @@ def metadata(modelpath):
         used = _field(reader, f"{architecture}.expert_used_count")
     count = count if isinstance(count, int) and count >= 0 else 0
     used = used if isinstance(used, int) and used >= 0 else 0
-    littlebit = any(".lb_" in tensor.name for tensor in reader.tensors)
+    littlebit = reader["packed"] if isinstance(reader, dict) else any(".lb_" in tensor.name for tensor in reader.tensors)
+    def integer(name):
+        value = _field(reader, f"{architecture}.{name}")
+        return value if type(value) is int and 0 < value < 100_000_000 else None
+
+    heads = integer("attention.head_count")
+    width = integer("embedding_length")
+    head_dim = width // heads if width and heads else None
     eligible = bool(profile and count > 1 and 0 < used <= count and not littlebit)
     if littlebit:
         reason = "LittleBit GGUF factors need the native LittleBit engine"
@@ -80,6 +94,11 @@ def metadata(modelpath):
         reason = "Supported MoE header; full model validation occurs at launch"
     return {
         "format": "gguf", "path": str(path), "architecture": architecture,
+        "context": integer("context_length"), "blocks": integer("block_count"),
+        "kv_heads": integer("attention.head_count_kv") or heads,
+        "key_dim": integer("attention.key_length") or head_dim,
+        "value_dim": integer("attention.value_length") or head_dim,
+        "experimental": bool(_field(reader, "littlebit.experimental")),
         "profile": profile, "expert_count": count, "expert_used_count": used,
         "eligibleMoE": eligible, "littlebit": littlebit, "reason": reason,
     }

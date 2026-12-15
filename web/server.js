@@ -58,18 +58,61 @@
   }
   function example() {
     const url = status?.base_url || `http://127.0.0.1:${port.value || '1234'}/v1`;
-    const id = status?.model_id || model.value || 'MODEL_ID';
+    const id = model.value || status?.model_id || 'MODEL_ID';
     const json = JSON.stringify({model:id,messages:[{role:'user',content:'Hello!'}]}).replace(/'/g, "'\\''");
     return `curl ${url}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '${json}'`;
   }
+  const stateNames = {unloaded:'Unloaded', loading:'Loading', ready:'Ready', error:'Error'};
+  function renderWorkers(workers, changing) {
+    const schedule = status.scheduler;
+    const multi = schedule?.mode === 'multi';
+    $('scheduler').textContent = schedule
+      ? `${multi ? 'Multi-model' : 'Single model'} · ${schedule.running.length} running · ${schedule.waiting.length} queued`
+      : 'Single model';
+    $('scheduler').classList.toggle('active', multi);
+    const container = $('workers');
+    const signature = JSON.stringify(workers.map(w => w.model_id));
+    if (container.dataset.signature !== signature) {
+      container.dataset.signature = signature;
+      container.replaceChildren(...workers.map(({model_id}) => {
+        const row = document.createElement('div'); row.className = 'server-worker';
+        const select = document.createElement('button');
+        select.type = 'button'; select.className = 'server-worker-select';
+        const id = document.createElement('strong'); id.textContent = model_id;
+        select.append(id, document.createElement('span'));
+        select.onclick = () => { model.value = model_id; showError(''); render(); };
+        const unload = document.createElement('button');
+        unload.type = 'button'; unload.className = 'server-secondary';
+        unload.setAttribute('aria-label', 'Unload ' + model_id);
+        unload.onclick = () => action('unload', {model:model_id});
+        row.append(select, unload);
+        return row;
+      }));
+    }
+    workers.forEach((w, i) => {
+      const row = container.children[i], [select, unload] = row.children;
+      const match = r => r.scope === 'server' && r.model === w.model_id;
+      const queued = schedule?.waiting.filter(match).length || 0;
+      const count = schedule?.running.filter(match).length || 0;
+      const label = count ? `${count} running` : stateNames[w.model_status];
+      const active = w.model_id === model.value;
+      row.classList.toggle('selected', active);
+      select.setAttribute('aria-pressed', String(active));
+      select.disabled = changing || !status.models.some(m => m.id === w.model_id);
+      const mode = w.inference?.experimental ? w.inference.mode + ' · ' + w.inference.passes + '×' : '';
+      const profile = w.effective_options?.optimization;
+      select.children[1].textContent = [label, mode, profile && profile !== 'off' ? profile : '', queued ? `${queued} queued` : '',
+        w.rss_bytes != null ? bytes(w.rss_bytes) + ' RAM' : '', w.error].filter(Boolean).join(' · ');
+      unload.textContent = w.model_status === 'loading' ? 'Cancel' : 'Unload';
+      unload.disabled = changing;
+    });
+  }
   function render() {
     if (!status) return;
-    const running = !!status.running, loading = status.model_status === 'loading';
+    const running = !!status.running;
     const changing = busy.has('start') || busy.has('stop') || busy.has('unload');
     $('state').textContent = running ? 'Running' : 'Stopped';
     $('state').classList.toggle('active', running);
-    $('model-state').textContent = ({unloaded:'Unloaded',loading:'Loading',ready:'Ready',error:'Error'})[status.model_status] || 'Unknown';
-    $('model-state').classList.toggle('active', status.model_status === 'ready');
     if (document.activeElement !== port && !port.dataset.edited) port.value = status.port || 1234;
     const current = model.value, models = Array.isArray(status.models) ? status.models : [];
     const signature = JSON.stringify(models.map(m => [m.id,m.name,m.backend,m.ssd,m.available,m.reason,m.native_context]));
@@ -81,6 +124,15 @@
       model.value = models.some(m => m.id === current) ? current : (status.model_id || '');
     }
     const selected = models.find(m => m.id === model.value);
+    const workers = status.workers || [];
+    const worker = workers.find(w => w.model_id === model.value);
+    const full = workers.length >= status.max_models;
+    renderWorkers(workers, changing);
+    $('capacity').textContent = full
+      ? 'Both slots are in use. Include the model ID in each request. Unload a model to free its slot.'
+      : 'Load up to two models. Each uses additional memory, separate from chat.';
+    $('model-state').textContent = stateNames[worker?.model_status || 'unloaded'];
+    $('model-state').classList.toggle('active', worker?.model_status === 'ready');
     syncModelPlacement(selected);
     serverParamsEditor?.setModel(selected || null);
     $('ssd-options').hidden = !(status.ssd_available && selected?.ssd?.eligibleMoE);
@@ -88,21 +140,23 @@
     budget.disabled = !ssd.checked || changing;
     ssd.disabled = changing; model.disabled = changing;
     $('url').textContent = status.base_url || 'Start the server to get a URL';
-    $('model-id').textContent = status.model_id || 'No model loaded';
-    $('ctx').textContent = Number.isFinite(status.active_ctx)
-      ? `${status.active_ctx.toLocaleString()}${selected?.native_context ? ` / ${selected.native_context.toLocaleString()}` : ''}`
+    $('model-id').textContent = model.value || 'No model selected';
+    $('ctx').textContent = Number.isFinite(worker?.active_ctx)
+      ? `${worker.active_ctx.toLocaleString()}${selected?.native_context ? ` / ${selected.native_context.toLocaleString()}` : ''}`
       : '—';
-    $('weights').textContent = bytes(status.model_bytes); $('memory').textContent = bytes(status.rss_bytes);
+    $('weights').textContent = bytes(worker?.model_bytes); $('memory').textContent = bytes(worker?.rss_bytes);
     $('example').textContent = example();
     $('start').disabled = running || changing;
     $('stop').disabled = !running || changing;
     port.disabled = running || changing;
     $('compatibility').textContent = selected?.reason || ''; $('compatibility').hidden = !selected?.reason;
-    $('load').disabled = selected?.available === false || !running || !model.value || loading || busy.has('load') || changing;
-    $('unload').disabled = !running || (status.model_status === 'unloaded' && !busy.has('load')) || changing;
-    $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !status.model_id;
-    if (status.error && errorSource !== 'action') showError(status.error, 'status');
-    else if (!status.error && errorSource === 'status') showError('');
+    const inUse = status.scheduler && [...status.scheduler.running, ...status.scheduler.waiting]
+      .some(r => r.scope === 'server' && r.model === model.value);
+    $('load').textContent = worker ? 'Reload model' : workers.length ? 'Load second model' : 'Load model';
+    $('load').disabled = !selected || selected.available === false || !running || (!worker && full) ||
+      worker?.model_status === 'loading' || inUse || busy.has('load') || changing;
+    $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !model.value;
+    if (errorSource === 'status') showError('');
   }
   function showError(message, source = '') { errorSource = message ? source : ''; $('error').textContent = message; $('error').hidden = !message; }
   async function refresh() {
@@ -135,7 +189,7 @@
   $('close').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => { clearInterval(timer); timer = null; });
   port.addEventListener('input', () => { port.dataset.edited = '1'; if (status) render(); });
-  model.addEventListener('change', () => { lastSyncedModel = ''; render(); });
+  model.addEventListener('change', () => { lastSyncedModel = ''; showError(''); render(); });
   ssd.addEventListener('change', render);
   $('start').addEventListener('click', () => { if (!port.reportValidity()) return; action('start', {port:Number(port.value)}); });
   $('stop').addEventListener('click', () => action('stop', {}));
@@ -165,8 +219,7 @@
       serverParamsEditor?.setModel(selected || null, { forceRefresh: true });
     }
   });
-  $('unload').addEventListener('click', () => action('unload', {}));
   $('copy-url').addEventListener('click', () => copy(status?.base_url || '', $('copy-url')));
-  $('copy-model').addEventListener('click', () => copy(status?.model_id || '', $('copy-model')));
+  $('copy-model').addEventListener('click', () => copy(model.value, $('copy-model')));
   $('copy-example').addEventListener('click', () => copy(example(), $('copy-example')));
 })();

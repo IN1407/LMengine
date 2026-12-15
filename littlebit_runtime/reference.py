@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 
+from .modes import InferencePlan, RecurrentTransformer
+
 
 def load(path, device="cpu", *, architecture=None, trust_pickle=False, trust_remote_code=False):
     """Dispatch only to explicit, implemented architecture adapters."""
@@ -170,12 +172,23 @@ def _match_stop_sequence(text, stops):
 
 
 class ReferenceEngine:
-    def __init__(self, model, backend, tokenizer, name, ctx=4096):
+    def __init__(self, model, backend, tokenizer, name, ctx=4096, *, plan=InferencePlan()):
+        self.plan = plan
+        if plan.mode != "off":
+            from . import transformers_backend
+            if backend is not transformers_backend:
+                raise ValueError("Use the Transformers adapter for repeated passes and latent feedback")
+            backend = RecurrentTransformer(plan)
+            ctx = min(ctx, getattr(model.config, "max_position_embeddings", ctx))
         self.model, self.backend, self.tokenizer, self.name, self.ctx = model, backend, tokenizer, name, ctx
         self.lock = threading.Lock()
 
-    def reply(self, body):
+    def generate(self, ids, **kwargs):
         import torch
+        tokens = torch.tensor([ids], dtype=torch.long, device=next(self.model.parameters()).device)
+        return stream_tokens(self.model, self.backend, tokens, **kwargs)
+
+    def reply(self, body):
         from .parameters import normalize_stop_sequences, truncate_messages
         if body.get("model", self.name) != self.name:
             raise ValueError(f"Available model: {self.name}")
@@ -212,10 +225,13 @@ class ReferenceEngine:
         def count_fn(msgs):
             return len(encode_messages(self.tokenizer, msgs, chat_template_kwargs=tpl_kwargs))
 
+        ctx = self.ctx - self.plan.latent_steps
+        if ctx < 2:
+            raise ValueError("Latent positions leave insufficient context for a prompt and reply")
         if overflow == "truncate":
-            reserve = (raw_max_tokens if 0 < raw_max_tokens < self.ctx
-                       else max(1, min(512, self.ctx // 4)))
-            ctx_limit = max(1, self.ctx - 1) if raw_max_tokens == -1 else max(1, self.ctx - reserve)
+            reserve = (raw_max_tokens if 0 < raw_max_tokens < ctx
+                       else max(1, min(512, ctx // 4)))
+            ctx_limit = max(1, ctx - 1) if raw_max_tokens == -1 else max(1, ctx - reserve)
             limit = min(max_input, ctx_limit) if max_input is not None else ctx_limit
             messages, _, _ = truncate_messages(messages, count_fn, limit)
             ids = encode_messages(self.tokenizer, messages, chat_template_kwargs=tpl_kwargs)
@@ -228,19 +244,18 @@ class ReferenceEngine:
                 )
         if not ids:
             raise ValueError("Encoded prompt is empty")
-        if raw_max_tokens == -1 or (overflow == "truncate" and len(ids) < self.ctx and len(ids) + raw_max_tokens > self.ctx):
-            max_tokens = max(1, self.ctx - len(ids))
+        if raw_max_tokens == -1 or (overflow == "truncate" and len(ids) < ctx and len(ids) + raw_max_tokens > ctx):
+            max_tokens = max(1, ctx - len(ids))
         else:
             max_tokens = raw_max_tokens
-        if len(ids) >= self.ctx or len(ids) + max_tokens > self.ctx:
-            raise ValueError(f"Prompt plus reply exceeds the {self.ctx}-position context limit")
-        tokens = torch.tensor([ids], dtype=torch.long, device=next(self.model.parameters()).device)
-        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if len(ids) >= ctx or len(ids) + max_tokens > ctx:
+            raise ValueError(f"Prompt plus reply exceeds the {ctx}-position context limit")
+        eos = getattr(self.tokenizer, "eos_token_ids", None) or getattr(self.tokenizer, "eos_token_id", None)
         eos_ids = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
         generated, emitted, text, start, first = [], "", "", time.perf_counter(), None
         finish = "length"
         holdback = max((len(s) - 1 for s in stops), default=0)
-        for ident in stream_tokens(self.model, self.backend, tokens, max_tokens=max_tokens,
+        for ident in self.generate(ids, max_tokens=max_tokens,
                 temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
                 repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
@@ -282,9 +297,15 @@ class ReferenceEngine:
         if body.get("include_raw"):
             from .chat_format import raw_trace
             raw = {"raw": raw_trace(self.tokenizer, ids, generated)}
-        yield {**raw, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
+            if self.plan.mode != "off":
+                raw["raw"]["note"] = (f"{self.plan.passes} pass(es) per position, {self.plan.latent_steps} "
+                                      "continuous latent positions without printable token IDs.")
+        info = {"inference":self.plan.describe()} if self.plan.mode != "off" else {}
+        yield {**raw, **info, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
                "timings": {"prompt_n": len(ids), "predicted_n": len(generated),
                            "predicted_per_second": max(0, len(generated) - 1) / max(1e-9, time.perf_counter() - (first or start)),
+                           "prompt_ms": ((first or start) - start) * 1000,
+                           "prompt_per_second": len(ids) / max(1e-9, (first or start) - start),
                            "total_ms": elapsed * 1000}}
 
 
@@ -343,7 +364,9 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 self.json_reply(200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
-                                                  "finish_reason": finish}], "usage": usage, **({"raw": raw} if raw else {})})
+                                                  "finish_reason": finish}], "usage": usage,
+                                      **{k: chunk[k] for k in ("inference", "timings") if k in chunk},
+                                      **({"raw": raw} if raw else {})})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (ValueError, TypeError, KeyError, RuntimeError) as error:
@@ -369,6 +392,10 @@ def main(argv, *, serve=False):
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--ctx-size", type=int, default=4096)
     if serve:
+        parser.add_argument("--prefill-step-size", type=int, default=256)
+        parser.add_argument("--inference-mode", choices=("off","loop","coconut","both"), default="off")
+        parser.add_argument("--loop-passes", type=int, default=2)
+        parser.add_argument("--latent-steps", type=int, default=1)
         parser.add_argument("--host", choices=("127.0.0.1",), default="127.0.0.1")
         parser.add_argument("--port", type=int, default=8083)
         parser.add_argument("--alias")
@@ -377,6 +404,9 @@ def main(argv, *, serve=False):
         parser.add_argument("--max-tokens", type=int, default=128)
         parser.add_argument("--temperature", type=float, default=0.)
     args = parser.parse_args(argv)
+    if serve and args.architecture == "mlx":
+        from .mlx_latent import serve_modes
+        return serve_modes(args, InferencePlan.parse(vars(args)))
     import torch
     from transformers import AutoTokenizer
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -399,7 +429,12 @@ def main(argv, *, serve=False):
             generated.append(ident)
         print(tokenizer.decode(generated, skip_special_tokens=True))
         return
-    engine = ReferenceEngine(model, backend, tokenizer, args.alias or args.model.name, args.ctx_size)
+    engine = ReferenceEngine(model, backend, tokenizer, args.alias or args.model.name, args.ctx_size,
+                             plan=InferencePlan.parse(vars(args)))
+    serve_engine(engine, args)
+
+
+def serve_engine(engine, args):
     with ThreadingHTTPServer((args.host, args.port), ReferenceHandler) as server:
         server.engine = engine
         print(f"Reference server: http://{args.host}:{server.server_port}", flush=True)

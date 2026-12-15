@@ -24,3 +24,5 @@ __pycache__/
 !.env.sample
 *.pem
 *.key
+
+/target/

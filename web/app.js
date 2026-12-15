@@ -23,7 +23,7 @@ function readStore() {
 
 const state = readStore();
 let inventory = { models: [], active: null, status: "connecting" };
-let running = null;
+const running = new Map(); // Each conversation owns its stream and stop button.
 let popup = null;
 let saveTimer, drawFrame;
 let followScroll = true;
@@ -93,45 +93,57 @@ let chatParamsEditor = null;
 function telemetry() {
   const chat = current();
   const model = inventory.models.find(m => m.id === chat.model);
-  const selectedActive = Boolean(model && inventory.active === model.id &&
-    Boolean(inventory.ssd_active) === Boolean(chat.use_ssd));
-  let status = inventory.status;
+  const worker = inventory.workers?.find(w => w.active === chat.model) || inventory;
+  const selectedActive = Boolean(model && worker.active === model.id &&
+    Boolean(worker.ssd_active) === Boolean(chat.use_ssd));
+  let status = worker.status;
   if (model && !selectedActive && !inventory.unreachable && status !== "connecting") status = "idle";
   $("runtime-status").dataset.status = status;
   $("runtime-status").textContent = ({ready:"Ready", idle:"On demand", loading:"Loading", error:"Unavailable", connecting:"Connecting"})[status] || status;
   $("runtime-model").textContent = model ? modelName(model.id) : "—";
+  const schedule = inventory.scheduler;
+  $("runtime-scheduler").hidden = !schedule || (schedule.mode === "single" && !schedule.waiting.length);
+  if (schedule) $("runtime-scheduler").textContent =
+    `${schedule.mode === "multi" ? "Multi-model" : "Single model"} · ${schedule.running.length} running · ${schedule.waiting.length} queued`;
   const last = [...chat.messages].reverse().find(m => m.role === "assistant" && m.model === chat.model && m.usage);
   const u = last?.usage || {};
   $("prompt-count").textContent = Number.isFinite(u.prompt_tokens) ? fmt.format(u.prompt_tokens) : "—";
   $("output-count").textContent = Number.isFinite(u.completion_tokens) ? fmt.format(u.completion_tokens) : "—";
   $("speed").textContent = last?.speed > 0 ? last.speed.toFixed(1) + " tok/s" : "—";
   const savedCtx = window.LMengineParams?.getModelParams("chat", chat.model)?.context_length;
-  const activeCtx = selectedActive && Number.isFinite(inventory.active_ctx) ? inventory.active_ctx : (savedCtx || inventory.default_ctx);
+  const activeCtx = selectedActive && Number.isFinite(worker.active_ctx) ? worker.active_ctx : (savedCtx || inventory.default_ctx);
   const nativeCtx = model?.native_context;
   $("runtime-ctx").textContent = activeCtx
     ? `${fmt.format(activeCtx)}${nativeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
     : (nativeCtx ? `Native ${fmt.format(nativeCtx)}` : "—");
-  $("weights").textContent = bytes(selectedActive ? inventory.model_bytes : null);
-  $("memory").textContent = bytes(selectedActive ? inventory.rss_bytes : null);
+  $("weights").textContent = bytes(selectedActive ? worker.model_bytes : null);
+  $("memory-context-row").hidden = !(selectedActive && worker.context_bytes > 0);
+  $("memory-context").textContent = bytes(selectedActive ? worker.context_bytes : null);
+  $("memory").textContent = bytes(selectedActive ? worker.rss_bytes : null);
 }
 function ssdControls() {
   const chat = current(), model = inventory.models.find(m => m.id === chat.model);
   const eligible = Boolean(model?.ssd?.eligibleMoE);
   const available = Boolean(inventory.ssd_available);
   const toggle = $("ssd-toggle"), budget = $("ssd-budget");
-  toggle.disabled = !eligible || !available || Boolean(running) || inventory.unreachable;
+  const params = window.LMengineParams?.getModelParams("chat", chat.model);
+  const incompatible = (params?.inference_mode || "off") !== "off" || (params?.optimization || "off") !== "off";
+  toggle.disabled = !eligible || !available || running.has(chat.id) || inventory.unreachable || (incompatible && !chat.use_ssd);
   toggle.checked = eligible && Boolean(chat.use_ssd);
   budget.disabled = toggle.disabled || !toggle.checked;
   if (document.activeElement !== budget) budget.value = chat.ram_budget_gb ?? "";
   $("ssd-help").textContent = !eligible ? (model?.ssd?.reason || "Available for supported MoE GGUF models.") :
     !available ? "Build the InferSSD engine to enable offload." :
+    incompatible ? "Turn off inference modes and optimization before enabling SSD offload." :
     toggle.checked ? "MoE experts stream from SSD. Lower RAM use trades speed for disk reads. Applies on the next reply." :
     "Stream MoE experts from SSD to fit larger models. Enable before your next reply.";
 }
-let pollPending = false;
-async function poll() {
-  if (pollPending) return;
-  pollPending = true;
+let pollPending = null;
+function poll() {
+  if (!pollPending) pollPending = refreshInventory().finally(() => { pollPending = null; });
+  return pollPending;
+}
+async function refreshInventory() {
   try {
     const res = await fetch("/api/models", {cache:"no-store"});
     if (!res.ok) throw new Error();
@@ -142,8 +154,8 @@ async function poll() {
       modelOptions(); syncParamsDialogModel(); syncSystemPromptUI(); renderMessages();
     }
   } catch {
-    inventory = {...inventory, status:"error", unreachable:true, rss_bytes:null, model_bytes:null};
-  } finally { pollPending = false; telemetry(); updateControls(); }
+    inventory = {...inventory, status:"error", unreachable:true, rss_bytes:null, model_bytes:null, workers:[], scheduler:null};
+  } finally { telemetry(); updateControls(); }
 }
 
 function dismissMenu() { popup?.remove(); popup = null; }
@@ -201,7 +213,7 @@ function editChat(chat, mode) {
     if (rename) {
       if (input.value.trim()) chat.title = input.value.trim();
     } else {
-      if (running?.chat === chat.id) running.controller.abort();
+      running.get(chat.id)?.abort();
       state.chats = state.chats.filter(c => c.id !== chat.id);
       if (!state.chats.length) state.chats.push(makeChat(chat.model));
       if (state.active === chat.id) state.active = state.chats[0].id;
@@ -220,6 +232,10 @@ function sidebar() {
     select.title = chat.title;
     select.setAttribute("aria-current", chat.id === state.active ? "page" : "false");
     select.append(icon("chat"), el("span", "", chat.title));
+    if (running.has(chat.id)) {
+      row.classList.toggle("generating", true);
+      select.setAttribute("aria-label", chat.title + " · Reply in progress");
+    }
     select.onclick = () => chooseChat(chat.id);
     const more = el("button", "more");
     more.setAttribute("aria-label", "Options for " + chat.title);
@@ -317,18 +333,28 @@ function renderMessages() {
       details.append(el("summary","","Reasoning"), el("div","reason-body",reasoning)); node.append(details);
     }
     const body = el("div","message-body"); withCodeBlocks(body,answer); node.append(body);
-    if (!answer && !reasoning && running?.message === msg.id) node.append(el("div","reply-pending","Generating…"));
+    if (!answer && !reasoning && msg.pending) node.append(el("div","reply-pending","Waiting for first token…"));
     const meta = el("div","message-meta");
     const status = [];
+    if (msg.inference?.experimental) {
+      const {mode, passes, latent_steps} = msg.inference;
+      status.push(({loop:"Loop", coconut:"Coconut", both:"Both"})[mode] + " · " +
+        passes + (passes === 1 ? " pass" : " passes") + " · " + latent_steps + " latent");
+    }
     if (msg.error) status.push(msg.error);
     if (msg.stopped) status.push("Stopped");
     if (msg.limited) status.push("Reached response limit");
     if (msg.usage && Number.isFinite(msg.usage.completion_tokens)) status.push(fmt.format(msg.usage.completion_tokens) + " tokens");
     if (msg.speed > 0) status.push(msg.speed.toFixed(1) + " tok/s");
+    if (msg.prefill > 0) status.push(fmt.format(Math.round(msg.prefill)) + " prompt tok/s");
+    if (msg.optimization) status.push(({memory:"Q8 KV", prefill:"Tuned prefill", repeat:"N-gram drafting", basinkv:"BasinKV"})[msg.optimization]);
+    if (msg.drafted > 0) status.push(msg.accepted + "/" + msg.drafted + " draft tokens accepted");
+    else if (msg.optimization === "repeat") status.push("No drafts");
+    if (msg.firstMs > 0) status.push(Math.round(msg.firstMs) + " ms to first token");
     meta.append(document.createTextNode(status.join(" · ")));
     const raw = el("button", "raw-button", "Raw"); raw.type = "button";
     raw.onclick = () => showRaw(msg); meta.append(raw);
-    if (answer && running?.message !== msg.id) {
+    if (answer && !msg.pending) {
       const copy = el("button","icon-button"); copy.setAttribute("aria-label","Copy answer"); copy.append(icon("copy"));
       copy.onclick = async () => { try { await navigator.clipboard.writeText(answer); copy.textContent="Copied"; } catch { notice("Copy is unavailable in this browser."); } };
       meta.append(copy);
@@ -340,14 +366,15 @@ function renderMessages() {
 }
 function updateControls() {
   ssdControls();
-  const stop = running?.chat === current().id;
+  const stop = running.has(current().id);
   $("send").classList.toggle("is-stop", Boolean(stop));
   $("send").setAttribute("aria-label", stop ? "Stop generation" : "Send message");
-  $("send").disabled = !stop && (Boolean(running) || !$("prompt").value.trim() ||
-    !inventory.models.some(m => m.id === current().model && m.available !== false) || inventory.unreachable);
+  $("send").disabled = !stop && (window.LMengineQuick?.saving() || !$("prompt").value.trim() ||
+    !inventory.models.some(m => m.id === current().model && m.available !== false) || Boolean(inventory.unreachable));
   const selected = inventory.models.find(m => m.id === current().model);
   $("model-compatibility").textContent = selected?.reason || "";
   $("model-compatibility").hidden = !selected?.reason;
+  window.LMengineQuick?.render(selected, current(), inventory, stop);
 }
 function fitPrompt() {
   const input = $("prompt"); input.style.height = "auto"; input.style.height = Math.min(148,input.scrollHeight) + "px";
@@ -431,9 +458,10 @@ async function readEvents(response, receive) {
 }
 async function send() {
   const chat=current();
-  if (running) { if (running.chat === chat.id) running.controller.abort(); return; }
+  if (running.has(chat.id)) { running.get(chat.id).abort(); return; }
   const text=$("prompt").value.trim();
   if (!text || !chat.model) return;
+  if (window.LMengineQuick?.saving()) return;
   if (chat.use_ssd && !$("ssd-budget").reportValidity()) return;
   notice("");
   const model = chat.model;
@@ -446,21 +474,22 @@ async function send() {
     const {answer,reasoning}=displayParts(m);
     return {role:"assistant",content:answer,...(reasoning ? {reasoning_content:reasoning} : {})};
   });
-  try { await settingsReady; } catch {}
-  const modelParams = { ...(window.LMengineParams?.getModelParams("chat", model) || {}) };
-  const systemPrompt = chat.systemPrompt?.trim() ? chat.systemPrompt : (modelParams.system_prompt || "");
-  delete modelParams.system_prompt;
-  delete modelParams.use_ssd;
-  delete modelParams.ram_budget_gb;
-  if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
-  if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
   const reply = {id:newId(),role:"assistant",model,ssd:use_ssd,content:"",reasoning:"",pending:true};
   const controller = new AbortController();
-  running = {controller, chat:chat.id, message:reply.id};
+  running.set(chat.id, controller);
   if (chat.title === "New conversation" && chat.messages.length === 1) chat.title = text.slice(0,64);
   chat.messages.push(reply); chat.draft=""; chat.updated=Date.now(); followScroll=true; renderAll(); save();
   let first, last;
   try {
+    await settingsReady;
+    const modelParams = { ...(window.LMengineParams?.getModelParams("chat", model) || {}) };
+    const systemPrompt = chat.systemPrompt?.trim() ? chat.systemPrompt : (modelParams.system_prompt || "");
+    delete modelParams.system_prompt;
+    delete modelParams.use_ssd;
+    delete modelParams.ram_budget_gb;
+    if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
+    if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
+    const sentAt = performance.now();
     const response=await fetch("/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({model,messages,use_ssd,ram_budget_gb,include_raw:true,stream:true,stream_options:{include_usage:true},...modelParams}),signal:controller.signal});
     if (!response.ok) {
@@ -473,8 +502,15 @@ async function send() {
       const delta=event.choices?.[0]?.delta || {};
       if (event.choices?.[0]?.finish_reason === "length") reply.limited = true;
       if (delta.content || delta.reasoning_content || delta.reasoning) {
-        last=performance.now(); if (first == null) first=last;
+        last=performance.now(); if (first == null) { first=last; reply.firstMs = first - sentAt; }
         reply.content+=delta.content || ""; reply.reasoning+=delta.reasoning_content || delta.reasoning || "";
+      }
+      if (event.inference) reply.inference=event.inference;
+      if (event.optimization?.profile) reply.optimization = event.optimization.profile;
+      if (event.timings?.prompt_per_second > 0) reply.prefill = event.timings.prompt_per_second;
+      if (event.timings?.draft_n > 0) {
+        reply.drafted = event.timings.draft_n;
+        reply.accepted = event.timings.draft_n_accepted || 0;
       }
       if (event.raw) reply.raw=event.raw;
       if (event.usage) reply.usage=event.usage;
@@ -495,7 +531,7 @@ async function send() {
     else { reply.error="Generation failed"; if (state.active === chat.id) notice(error.message); }
   } finally {
     delete reply.pending;
-    running=null; chat.updated=Date.now();
+    running.delete(chat.id); chat.updated=Date.now();
     if (state.active === chat.id) { renderMessages(); telemetry(); }
     sidebar(); updateControls(); save(); poll();
   }
@@ -546,7 +582,7 @@ $("params-open").onclick = async () => {
 $("params-close").onclick = () => $("params-dialog").close();
 window.addEventListener("lmengine-settings-changed", () => {
   syncSystemPromptUI();
-  telemetry();
+  telemetry(); updateControls();
 });
 $("system-prompt").oninput = () => {
   current().systemPrompt = $("system-prompt").value;
@@ -574,7 +610,7 @@ $("ssd-budget").oninput = e => {
 $("prompt").oninput = () => { current().draft=$("prompt").value; fitPrompt(); updateControls(); saveSoon(); };
 $("prompt").onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    e.preventDefault(); if (!running && !$("send").disabled) send();
+    e.preventDefault(); if (!running.has(current().id) && !$("send").disabled) send();
   }
 };
 $("composer").onsubmit = e => { e.preventDefault(); send(); };

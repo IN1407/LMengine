@@ -17,7 +17,11 @@ PACKED_ARCHES = {"llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3", "opt"}
 
 def q1_blocks(words):
     """Reblock LittleBit negative-sign words as positive-sign ggml Q1_0 blocks."""
+    from . import runtime_core
     rows, width_words = words.shape
+    if runtime_core.native and rows and width_words:
+        raw = runtime_core.native.q1_blocks(np.asarray(words, dtype="<u4").tobytes(), rows)
+        return np.frombuffer(raw, dtype=np.uint8).reshape(rows, -1)
     n_blocks = (width_words + 3) // 4
     padded = np.zeros((rows, n_blocks * 4), dtype="<u4")
     padded[:, :width_words] = words
@@ -65,7 +69,7 @@ def write_projection(model, checkpoint, prefix, gguf, torch):
             writer.add_tensor(f"{base}.lb_{key}{suffix}", np.asarray(scale, dtype=np.float32))
 
 
-def convert(source, output, *, packed=True, outtype="f16", use_temp_file=False):
+def convert(source, output, *, packed=True, outtype="f16", use_temp_file=False, progress=None):
     import torch
     source = Path(source).resolve()
     output = Path(output).absolute()
@@ -107,8 +111,13 @@ def convert(source, output, *, packed=True, outtype="f16", use_temp_file=False):
         def prepare_tensors(self):
             if packed:
                 self.gguf_writer.add_uint32("littlebit.format_version", 1)
-                for prefix in checkpoint.projections:
+                total = len(checkpoint.projections)
+                for i, prefix in enumerate(checkpoint.projections,1):
                     write_projection(self, checkpoint, prefix, gguf, torch)
+                    if progress:
+                        progress("Packing trained factors",i,total)
+                if progress:
+                    progress("Writing packed GGUF",total,total)
             super().prepare_tensors()
 
     output.parent.mkdir(parents=True, exist_ok=True)

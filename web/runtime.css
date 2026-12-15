@@ -1,0 +1,79 @@
+/* Quick inference choices stay with the composer, including on a narrow layout. */
+.quick-tools { margin:0 0 11px; font-size:12px; color:#adc2db }
+.quick-row, #quick-modes, #quick-littlebit, .quick-profile, .path-row, #packing-job, .folder-entry {
+  display:flex; align-items:center; gap:8px;
+}
+.quick-row { flex-wrap:wrap; gap:8px 10px }
+#quick-modes { padding:3px; gap:2px; border-radius:10px; background:#0c1929; border:1px solid #273e58 }
+#quick-modes button, #quick-littlebit, .quick-profile {
+  font-size:12px; font-weight:550; white-space:nowrap; border:1px solid transparent; border-radius:7px;
+  background:none; padding:6px 12px; color:#afc6df; line-height:16px;
+}
+#quick-modes button[aria-pressed="true"] {
+  background:#183e66; border-color:#34699c; color:#deefff; box-shadow:0 1px 2px #03081244;
+}
+#quick-modes button:enabled:hover, #quick-littlebit:enabled:hover, .folder-link:hover, .folder-model:hover {
+  background:#163452; color:white; border-color:#3e7bad;
+}
+#quick-modes button:disabled:not([aria-pressed="true"]), #quick-littlebit:disabled,
+.quick-profile:has(select:disabled), #folders-add:disabled { opacity:.58; cursor:default }
+#quick-littlebit, .quick-profile { padding:7px 11px; background:#101e30; border:1px solid #2a405a; border-radius:9px; color:#cbe4fc }
+#quick-littlebit svg, .folder-entry svg { width:16px; height:16px; color:#71c7ff; flex:none }
+.quick-profile { margin-left:auto; padding:5px 8px 5px 11px; gap:6px; color:#98b2cc }
+.quick-profile select { font:inherit; background:transparent; color:#deefff; border:0; height:24px; max-width:142px; field-sizing:content }
+.quick-profile option { background:#101e30; color:#e8f2ff }
+#quick-note { margin:7px 2px 0; line-height:1.5; font-size:11.5px; color:#99b1cb }
+#quick-note.is-experimental { color:#efc085 }
+#packing-job { margin-top:9px; padding:9px 12px; border-radius:9px; background:#0e2238; color:#bddcfb }
+#packing-stage { flex:0 1 auto }
+#packing-progress { accent-color:#63baff; min-width:40px; flex:1 1 100px; height:6px }
+#packing-cancel, .folder-link { flex:none; padding:5px 10px; border:1px solid #3b5675; border-radius:7px; background:#162c45; color:#cbe3fc; font-size:12px }
+#packing-job[hidden], #folder-status[hidden], #folder-results[hidden] { display:none }
+#folders-dialog { padding:0; width:min(620px, calc(100vw - 28px)); max-height:calc(100dvh - 34px); overflow:auto; border-radius:17px; background:#0b1625 }
+.folders-body { padding:22px 25px 25px }
+#folders-form label { display:block; margin:0 0 8px; font-size:13px; font-weight:600; color:#d9eafb }
+#folder-path { min-width:0; padding:10px 12px; font-size:13px; background:#091321 }
+#folders-add { white-space:nowrap; flex:none; padding:10px 15px; border-radius:8px; font-size:13px; font-weight:600 }
+.folder-help { margin:9px 0 18px; font-size:12px; line-height:1.55; color:#98b1cc }
+#folder-status { margin:12px 0; padding:10px; border-radius:8px; line-height:1.45; font-size:13px; background:#132944; color:#abdcff; overflow-wrap:anywhere }
+#folder-status.is-error { background:#331e26; color:#ffbcc5 }
+.folder-entry { gap:12px; border-top:1px solid #24374f; padding:14px 0 }
+.folder-entry > div { min-width:0; flex:1 }
+.folder-entry strong, .folder-model { font-size:13px; font-weight:540; line-height:1.4; color:#d8e8f9; overflow-wrap:anywhere }
+.folder-entry span, .folder-model span { display:block; margin-top:4px; color:#8faac6; font-size:11px; font-weight:430 }
+#folder-results { display:grid; gap:7px; margin-top:12px }
+.folder-model { padding:10px 12px; border:1px solid #2c425a; background:#102035; border-radius:8px; text-align:left }
+.message-meta { flex-wrap:wrap }
+#sidebar { overflow-y:auto }
+#conversation-list { min-height:54px }
+@media (max-width:1050px) {
+  .topbar-actions .params-open-btn span { display:none }
+  .topbar-actions .params-open-btn { height:35px; padding:0 10px }
+  .topbar-actions { max-width:78%; gap:6px }
+}
+@media (max-width:870px) and (min-width:741px), (max-width:610px) {
+  .quick-row { gap:6px }
+  #quick-modes button { padding:6px 9px }
+  .quick-profile { margin-left:0 }
+  .quick-profile select { max-width:120px }
+  #quick-littlebit, .quick-profile { padding-left:8px; padding-right:8px }
+}
+@media (max-width:530px) {
+  .topbar-actions { max-width:calc(100% - 42px) }
+  #chat-title { display:none }
+  .quick-tools { margin-bottom:7px }
+  #quick-modes { width:100% }
+  #quick-modes button { flex:1; padding:5px 6px }
+  .quick-profile { margin-left:auto; padding-top:3px; padding-bottom:3px }
+  #quick-littlebit { padding-top:6px; padding-bottom:6px }
+  #quick-note { font-size:11px; margin-top:5px }
+  .folders-body { padding:16px }
+  .path-row { flex-wrap:wrap }
+  #folders-add { width:100% }
+}
+@media (max-height:540px) {
+  #quick-note { max-height:3em; overflow:auto }
+  #prompt { max-height:64px }
+}
+#memory-context-row[hidden] { display:none }
+#empty-state h1 { letter-spacing:-.048em }
