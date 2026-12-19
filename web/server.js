@@ -109,12 +109,120 @@
         progress.max = w.load_progress.total;
         progress.value = w.load_progress.done;
       } else progress.removeAttribute('value');
-      select.children[1].textContent = [label, mode, profile && profile !== 'off' ? profile : '', queued ? `${queued} queued` : '',
+      select.children[1].textContent = [label, w.shared ? 'Shared with Chat' : '', mode, profile && profile !== 'off' ? profile : '', queued ? `${queued} queued` : '',
         w.rss_bytes != null ? bytes(w.rss_bytes) + ' RAM' : '', w.error].filter(Boolean).join(' · ');
       unload.textContent = w.model_status === 'loading' ? 'Cancel' : 'Unload';
+      unload.title = w.shared ? 'Release the API session. Chat keeps the model loaded.' : 'Unload this model';
       unload.disabled = changing;
     });
   }
+  const localTime = new Intl.DateTimeFormat(undefined, {year:'numeric', month:'short', day:'numeric',
+    hour:'2-digit', minute:'2-digit', second:'2-digit', fractionalSecondDigits:3, hourCycle:'h23'});
+  function when(iso) {
+    return iso && Number.isFinite(Date.parse(iso)) ? localTime.format(new Date(iso)) : '—';
+  }
+  let logData, logVersion, rawSequence = 0, rawKey = '';
+  async function showRaw() {
+    const id = $('raw-request').value;
+    const record = logData?.entries.find(row => row.id === id);
+    if (!record || $('raw-panel').hidden) return;
+    const key = id + (record.ended || '');
+    if (rawKey === key && record.ended) return;
+    const seq = ++rawSequence;
+    const output = $('raw-output');
+    if (rawKey !== key) output.textContent = 'Loading…';
+    try {
+      const data = await api('/api/server/log?request=' + encodeURIComponent(id));
+      if (seq !== rawSequence) return;
+      rawKey = key;
+      let response = data.response;
+      if (!record.stream && response) {
+        try { response = JSON.stringify(JSON.parse(response), null, 2); } catch {}
+      }
+      output.textContent = 'REQUEST\n' + (data.request || '—') + '\n\nRESPONSE\n' +
+        (response || (record.ended ? '—' : 'Waiting for output…')) +
+        (data.truncated ? '\n\n[Raw capture truncated]' : '');
+    } catch (error) {
+      if (seq === rawSequence) output.textContent = error.message;
+    }
+  }
+  function rawMode(open) {
+    ++rawSequence;
+    $('raw').setAttribute('aria-pressed', String(open));
+    $('raw-panel').hidden = !open;
+    $('log').hidden = open;
+    if (open) showRaw();
+    else { rawKey = ''; $('raw-output').textContent = ''; }
+  }
+  function renderLog(log) {
+    logData = log;
+    const version = JSON.stringify(log);
+    if (logVersion === version) {
+      if (!$('raw-panel').hidden) showRaw();
+      return;
+    }
+    logVersion = version;
+    const rows = log.entries.slice().reverse();
+    const terminal = $('log'), picker = $('raw-request');
+    const previous = picker.value;
+    const available = rows.filter(row => row.raw_available);
+    picker.replaceChildren(...available.map(row => new Option(
+      when(row.received) + ' · ' + row.scope + ' · ' + (row.model || row.requested || 'Automatic'), row.id)));
+    if (available.some(row => row.id === previous)) picker.value = previous;
+    $('raw').disabled = !available.length;
+    if (!available.length) rawMode(false);
+    const atTop = terminal.scrollTop < 8;
+    const offset = terminal.scrollHeight - terminal.scrollTop;
+    const items = rows.map(row => {
+      const item = document.createElement('article');
+      const head = document.createElement('div');
+      const badge = document.createElement('strong');
+      badge.className = 'log-state';
+      badge.dataset.state = row.state;
+      badge.textContent = row.state;
+      const source = row.scope === 'chat' ? 'Chat' : 'API';
+      const info = [source, row.stream ? 'stream' : 'JSON', row.status,
+        row.duration_ms != null ? (row.duration_ms / 1000).toFixed(2) + ' s' : '',
+        row.tokens != null ? row.tokens + ' tokens' : '', row.finish_reason].filter(Boolean);
+      head.append(badge, document.createTextNode(info.join(' · ')));
+      item.append(head);
+      const model = document.createElement('div');
+      model.className = 'log-model';
+      model.textContent = row.requested && row.requested === row.model
+        ? 'Selected & used · ' + row.model
+        : 'Selected  ' + (row.requested || 'Automatic') + '\nUsed      ' + (row.model || '—');
+      const times = document.createElement('div');
+      times.className = 'log-times';
+      for (const [label, value] of [['Received', row.received],
+        [row.first_observed ? 'Response received' : row.first_estimated ? 'First output (est.)' : 'First output', row.first], ['Ended', row.ended]]) {
+        const time = document.createElement('span');
+        const title = document.createElement('b');
+        title.textContent = label;
+        time.append(title, document.createTextNode(when(value)));
+        times.append(time);
+      }
+      item.append(model, times);
+      if (row.preview) {
+        const result = document.createElement('div');
+        result.className = 'log-preview';
+        result.textContent = row.preview;
+        item.append(result);
+      }
+      return item;
+    });
+    if (items.length) terminal.replaceChildren(...items);
+    else terminal.textContent = 'Waiting for a Chat or API request…';
+    terminal.scrollTop = atTop ? 0 : terminal.scrollHeight - offset;
+    $('log-note').textContent = log.error ? 'Could not write log.txt · ' + log.error :
+      'Timing and model details · log.txt · ' + bytes(log.limit) + ' limit. Raw messages are kept in memory only.';
+    $('log-note').title = log.path;
+    if (!$('raw-panel').hidden) showRaw();
+  }
+  $('raw').addEventListener('click', () => {
+    if ($('raw-panel').hidden && $('raw-request').options.length) $('raw-request').selectedIndex = 0;
+    rawMode($('raw-panel').hidden);
+  });
+  $('raw-request').addEventListener('change', showRaw);
   function render() {
     if (!status) return;
     const running = !!status.running;
@@ -138,8 +246,9 @@
     renderWorkers(workers, changing);
     $('capacity').textContent = full
       ? 'Both slots are in use. Include the model ID in each request. Unload a model to free its slot.'
-      : 'Load up to two models. Each uses additional memory, separate from chat.';
-    $('model-state').textContent = stateNames[worker?.model_status || 'unloaded'];
+      : 'Load up to two models. Chat and API sessions share loaded weights and keep separate conversations.';
+    const inChat = status.chat_models?.includes(model.value);
+    $('model-state').textContent = !worker && inChat ? 'Loaded in Chat' : stateNames[worker?.model_status || 'unloaded'];
     $('model-state').classList.toggle('active', worker?.model_status === 'ready');
     syncModelPlacement(selected);
     serverParamsEditor?.setModel(selected || null);
@@ -154,13 +263,14 @@
       : '—';
     $('weights').textContent = bytes(worker?.model_bytes); $('memory').textContent = bytes(worker?.rss_bytes);
     $('example').textContent = example();
+    if (status.log) renderLog(status.log);
     $('start').disabled = running || changing;
     $('stop').disabled = !running || changing;
     port.disabled = running || changing;
     $('compatibility').textContent = selected?.reason || ''; $('compatibility').hidden = !selected?.reason;
     const inUse = status.scheduler && [...status.scheduler.running, ...status.scheduler.waiting]
       .some(r => r.scope === 'server' && r.model === model.value);
-    $('load').textContent = worker ? 'Reload model' : workers.length ? 'Load second model' : 'Load model';
+    $('load').textContent = worker ? 'Apply model settings' : inChat ? 'Use loaded model' : workers.length ? 'Load second model' : 'Load model';
     $('load').disabled = !selected || selected.available === false || !running || (!worker && full) ||
       worker?.model_status === 'loading' || inUse || busy.has('load') || changing;
     $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !model.value;
@@ -195,7 +305,7 @@
     timer = setInterval(refresh, 2000);
   });
   $('close').addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => { clearInterval(timer); timer = null; });
+  dialog.addEventListener('close', () => { clearInterval(timer); timer = null; rawMode(false); });
   port.addEventListener('input', () => { port.dataset.edited = '1'; if (status) render(); });
   model.addEventListener('change', () => { lastSyncedModel = ''; showError(''); render(); });
   ssd.addEventListener('change', render);

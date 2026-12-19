@@ -8,7 +8,8 @@ import threading
 from urllib.parse import urlsplit
 
 from . import modes
-from .parameters import GENERATION_KEYS, LOAD_KEYS, editor_params, validate_params
+from .parameters import GENERATION_KEYS, LOAD_KEYS, editor_params, request_defaults, validate_params
+from .residency import LoadConflict
 from .web import Handler, WorkerSlot, reject_json_constant
 
 
@@ -21,8 +22,8 @@ class ServerError(ValueError):
 class APISlot(WorkerSlot):
     """An explicit model load. Unloading permanently invalidates its queue."""
 
-    def __init__(self, ctx, model):
-        super().__init__(ctx)
+    def __init__(self, ctx, model, pool):
+        super().__init__(ctx, pool)
         self.model = model
         self.model_status = "loading"
         self.error = None
@@ -53,9 +54,7 @@ class APIHandler(Handler):
             ]})
         self.reply(404, {"error": {"message": "Available endpoints: /v1/models and /v1/chat/completions"}})
 
-    def do_POST(self):
-        if not self.loopback():
-            return
+    def handle_post(self):
         if self.path != "/v1/chat/completions":
             return self.reply(404, {"error": {"message": "Use /v1/chat/completions for text generation"}})
         try:
@@ -63,6 +62,7 @@ class APIHandler(Handler):
             if not 0 < size <= 4 * 1024 * 1024:
                 return self.reply(413, {"error": {"message": "Chat must fit within 4 MiB"}})
             body = json.loads(self.rfile.read(size), parse_constant=reject_json_constant)
+            self.trace.received(body)
             if not isinstance(body, dict):
                 raise ValueError("Expected a chat request")
             if "model" in body and not isinstance(body["model"], str):
@@ -80,8 +80,9 @@ class APIHandler(Handler):
                 sys_prompt = server_cfg.get("system_prompt")
                 msgs = body.get("messages")
                 if isinstance(sys_prompt, str) and sys_prompt.strip() and isinstance(msgs, list) and not any(
-                        isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+                        isinstance(m, dict) and m.get("role") in ("system", "developer") for m in msgs):
                     body["messages"] = [{"role": "system", "content": sys_prompt}] + list(msgs)
+                server_cfg = request_defaults(server_cfg, body)
                 for key in GENERATION_KEYS - {"system_prompt"}:
                     if key not in server_cfg:
                         continue
@@ -97,7 +98,7 @@ class APIHandler(Handler):
 
 
 class LocalServer:
-    """Pin API workers independently of on-demand chat model switches."""
+    """Pin API leases independently of on-demand chat model switches."""
     max_models = 2
 
     def __init__(self, owner):
@@ -179,6 +180,8 @@ class LocalServer:
             result = {"running": running, "port": self.port,
                       "base_url": f"http://127.0.0.1:{self.port}/v1" if running else None,
                       "models": [model.describe() for model in self.owner.library.values()],
+                      "chat_models": [w.model.id for slot in self.owner.scheduler.chat
+                                      if (w := slot.worker) and w.state == "ready" and w.process.poll() is None],
                       "workers": rows, "max_models": self.max_models,
                       "scheduler": self.owner.scheduler.status()}
         # Process memory probes can be slow. Never block dispatch on them.
@@ -260,10 +263,16 @@ class LocalServer:
                     raise ServerError("This model is busy. Finish its requests or unload it first.", 409)
                 if not slot and len(self._slots) >= self.max_models:
                     raise ServerError("Both model slots are in use. Unload a model first.", 409)
+                if slot is None:
+                    slot = APISlot(self.owner.ctx, model, self.owner.pool)
+                budget = effective_budget if effective_ssd else None
+                options = self.owner.load_options(model, candidate_cfg)
+                try:
+                    self.owner.pool.validate(slot, model, effective_ssd, budget, options)
+                except LoadConflict as exc:
+                    raise ServerError(str(exc), 409) from exc
                 if params is not None:
                     candidate_cfg = self.owner.settings.set_model_params("server", model_id, params, replace=False)
-                if slot is None:
-                    slot = APISlot(self.owner.ctx, model)
                 slot.lock.acquire()
                 slot.model, slot.model_status, slot.error = model, "loading", None
                 slot.loaded_params = candidate_cfg
@@ -275,9 +284,8 @@ class LocalServer:
             def load_worker():
                 error = None
                 try:
-                    slot.select(model, use_ssd=effective_ssd,
-                                ram_budget_gb=effective_budget if effective_ssd else None,
-                                cancelled=slot.closing.is_set, load_options=self.owner.load_options(model, candidate_cfg))
+                    slot.select(model, use_ssd=effective_ssd, ram_budget_gb=budget,
+                                cancelled=slot.closing.is_set, load_options=options)
                 except Exception as exc:
                     error = str(exc) or "Model load failed."
                     slot.stop()

@@ -60,34 +60,45 @@ class Scheduler:
             return len(ids) >= 2
 
     def _next(self):
-        # Keep Python process lifetimes and locks local. The policy receives a
-        # value-only snapshot and can never start, evict or mutate a worker.
-        slots = [*self.chat, *self.pinned]
-        slots.extend(s for s in self.running if s not in slots)
-        state = []
-        for slot in slots:
-            batch = self.running.get(slot)
-            if not batch:
-                state.append(("", 0))
-                continue
-            free = 0
+        # Multiple logical slots can own the same process. Reserve capacity
+        # once per physical model and maintain one FIFO across Chat and API.
+        groups = {}
+        workers = {}
+        for slot, batch in self.running.items():
+            model_id = batch[0].model_id
+            groups.setdefault(model_id, []).extend(batch)
             worker = slot.worker
-            if (
-                slot in self.pinned
-                and worker is not None
-                and len(batch) < getattr(worker, "parallel", 1)
-                and self.multi_model()
-            ):
-                reserved = sum(r.tokens or worker.ctx for r in batch)
-                free = max(0, worker.ctx - reserved)
-            state.append((batch[0].model_id, free))
-        pending = [r for r in self.waiting if not r.target or not r.target.closing.is_set()]
-        queue = [(r.model_id, slots.index(r.target) if r.target else -1, r.tokens or 0) for r in pending]
+            if worker and worker.model.id == model_id:
+                workers[model_id] = worker
+        # The native chooser reserves its first two indices for unpinned chat.
+        # Resolve chat destinations here so all requests use the same budget.
+        state = [("", 0), ("", 0)]
+        indices = {}
+        for model_id, batch in groups.items():
+            worker = workers.get(model_id)
+            free = 0
+            if worker and worker.state == "ready" and len(batch) < getattr(worker, "parallel", 1):
+                if getattr(worker, "independent_contexts", False) is True:
+                    free = 1
+                else:
+                    free = max(0, worker.ctx - sum(r.tokens or worker.ctx for r in batch))
+            indices[model_id] = len(state)
+            state.append((model_id, free))
+        pending, queue = [], []
+        chat = next((s for s in self.chat if s not in self.running), None)
+        for request in self.waiting:
+            slot = request.target or chat
+            if slot is None or slot.closing.is_set():
+                continue
+            key = request.model_id
+            if key not in indices:
+                indices[key] = len(state)
+                state.append(("", 0))
+            independent = getattr(workers.get(key), "independent_contexts", False) is True
+            queue.append((key, indices[key], 1 if independent else request.tokens or 0))
+            pending.append((request, slot))
         selection = choose(queue, state, self.max_active_workers)
-        if selection is None:
-            return None, None
-        i, j = selection
-        return pending[i], slots[j]
+        return pending[selection[0]] if selection is not None else (None, None)
 
     def _acquire(self, request, disconnected):
         deadline = time.monotonic() + self.wait_timeout

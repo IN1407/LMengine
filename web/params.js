@@ -16,10 +16,10 @@
       title: 'Context & Token Limits',
       open: true,
       fields: [
-        { key: 'context_length', label: 'Context window (tokens)', type: 'int', min: 1, placeholder: 'Default', reload: true, hint: 'Shared by the prompt, thinking and answer. Larger windows can use more memory.' },
+        { key: 'context_length', label: 'Context window (tokens)', type: 'int', min: 1, placeholder: 'Default (e.g. 4096)', reload: true, hint: 'Runtime KV cache context size. Changing reloads model.' },
         { key: 'max_input_tokens', label: 'Max input tokens', type: 'int', min: 1, placeholder: 'Unlimited', hint: 'Hard input token cap before sending to model.' },
         { key: 'overflow_policy', label: 'Overflow policy', type: 'select', options: [['', 'Default (Error)'], ['error', 'Return error when exceeded'], ['truncate', 'Truncate oldest turns (keep system + latest)']], hint: 'Action when formatted prompt exceeds Max input tokens.' },
-        { key: 'max_tokens', label: 'Max output tokens', type: 'int', min: -1, placeholder: '512', hint: 'Use -1 to remove the output cap. The context window still applies.' },
+        { key: 'max_tokens', label: 'Max output tokens', type: 'int', min: -1, placeholder: '512 (-1 = unlimited)', hint: 'Use -1 for unlimited within context window.' },
         { key: 'n_keep', label: 'Context keep tokens (n_keep)', type: 'int', min: -1, placeholder: '0 (-1 = keep prompt)', hint: 'GGUF prompt tokens preserved during KV context shift.' },
       ],
     },
@@ -30,6 +30,9 @@
       fields: [
         { key: 'system_prompt', label: 'Default system prompt', type: 'textarea', placeholder: 'Optional default instructions for this model…', hint: 'Default instructions used in Chat when no per-conversation system prompt is set, and by Local server when API callers omit a system prompt.' },
         { key: 'enable_thinking', label: 'Thinking / reasoning trace', type: 'bool', trueLabel: 'Force enable', falseLabel: 'Disable', defaultLabel: 'Model template default' },
+        { key: 'reasoning_effort', label: 'Reasoning effort', type: 'select',
+          options: [['', 'Default (Low)'], ['off', 'Off'], ['low', 'Low'], ['high', 'High'], ['xhigh', 'Extra high']],
+          hint: 'Low still allows reasoning. Choose Off for a direct answer. Thinking and the final answer share the output limit.' },
       ],
     },
     {
@@ -159,7 +162,6 @@
     let activeModel = null;
     let modelMeta = null;
     let dirty = false;
-    let pendingSave = null;
 
     const root = document.createElement('div');
     root.className = 'params-editor';
@@ -310,7 +312,11 @@
     function writeFields(params) {
       const p = params || {};
       for (const [key, { field, control }] of inputs.entries()) {
-        const val = p[key];
+        let val = p[key];
+        if (key === 'reasoning_effort' && modelMeta?.chat_format?.reasoning_efforts) {
+          val ??= p.enable_thinking == null ? '' : (p.enable_thinking ? 'high' : 'off');
+          val = ({none: 'off', minimal: 'low', medium: 'low', max: 'xhigh'})[val] ?? val;
+        }
         if (val === undefined || val === null) {
           control.value = '';
         } else if (field.type === 'bool') {
@@ -327,6 +333,11 @@
     function readFields() {
       const out = {};
       for (const [key, { field, control }] of inputs.entries()) {
+        if ((key === 'reasoning_effort' && !modelMeta?.chat_format?.reasoning_efforts) ||
+            (key === 'enable_thinking' && modelMeta?.chat_format?.reasoning_efforts)) {
+          out[key] = null;
+          continue;
+        }
         if (control.validity?.badInput) {
           throw new Error(`${field.label} must be a valid number`);
         }
@@ -384,8 +395,10 @@
       const disabled = !activeModel;
       for (const { field, control, hint, label, details } of inputs.values()) {
         control.disabled = disabled;
-        if (field.key === 'enable_thinking') {
-          label.hidden = modelMeta?.chat_format?.can_toggle_thinking === false;
+        if (field.key === 'enable_thinking' || field.key === 'reasoning_effort') {
+          const hasEffort = Boolean(modelMeta?.chat_format?.reasoning_efforts);
+          label.hidden = field.key === 'reasoning_effort' ? !hasEffort
+            : hasEffort || modelMeta?.chat_format?.can_toggle_thinking === false;
           control.disabled = disabled || label.hidden;
         }
         if (field.key === 'optimization') {
@@ -399,8 +412,8 @@
           if (hint) hint.textContent = control.disabled ? 'Choose a compatible GGUF model.' : field.hint;
         }
       }
-      saveBtn.disabled = disabled || !!pendingSave;
-      saveApplyBtn.disabled = disabled || !!pendingSave;
+      saveBtn.disabled = disabled;
+      saveApplyBtn.disabled = disabled;
       resetBtn.disabled = disabled;
       savePresetBtn.disabled = disabled;
       if (changedModel || forceRefresh) {
@@ -470,23 +483,16 @@
     });
 
     async function doSave(apply) {
-      if (!activeModel || pendingSave) return;
-      const model = activeModel;
+      if (!activeModel) return;
       try {
         const params = { ...readFields(), ...(getExtraParams ? getExtraParams() : {}) };
         showStatus(apply ? 'Saving and applying model configuration…' : 'Saving parameters…');
-        saveBtn.disabled = saveApplyBtn.disabled = true;
-        pendingSave = saveModelParams(scope, model, params, { apply, replace: true });
-        const res = await pendingSave;
-        if (model !== activeModel) return;
+        const res = await saveModelParams(scope, activeModel, params, { apply, replace: true });
         writeFields(res.params);
         showStatus(apply ? 'Parameters saved and model reloaded.' : 'Parameters saved for this model.');
         if (onApplied) onApplied(res);
       } catch (err) {
-        if (model === activeModel) showStatus(err.message, true);
-      } finally {
-        pendingSave = null;
-        saveBtn.disabled = saveApplyBtn.disabled = !activeModel;
+        showStatus(err.message, true);
       }
     }
 
@@ -517,7 +523,6 @@
       writeParams: writeFields,
       showStatus,
       isDirty: () => dirty,
-      pendingSave: () => pendingSave,
     };
   }
 

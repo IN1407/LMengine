@@ -113,7 +113,8 @@ const awaitingResponse = new Set();
 function showWorker() {
   const panel = $("chat-worker"), bar = $("load-progress"), eject = $("eject-model");
   const loading = inventory.workers?.filter(w => w.status === "loading") || [];
-  const worker = loading.find(w => w.active === current().model) || loading[0] || inventory;
+  const server = inventory.server_workers?.find(w => w.active === current().model);
+  const worker = loading.find(w => w.active === current().model) || loading[0] || server || inventory;
   const busy = inventory.scheduler?.running.some(r => r.scope === "chat" && r.model === worker.active);
   const model = worker.active;
   panel.hidden = !model || inventory.unreachable || !["loading","ready"].includes(worker.status);
@@ -124,7 +125,7 @@ function showWorker() {
   $("worker-name").textContent = $("worker-name").title = modelName(model);
   $("worker-state").textContent = ejecting ? "Ejecting…" : pending ?
     (progress && progress.done === progress.total ? "Starting…" : "Loading into RAM") :
-    (worker.ssd_active ? "SSD offload" : "Loaded");
+    (worker === server ? "Loaded in Local server" : worker.shared ? "Shared in RAM" : worker.ssd_active ? "SSD offload" : "Loaded");
   bar.hidden = !pending;
   if (pending && progress?.total) {
     bar.max = progress.total;
@@ -136,10 +137,11 @@ function showWorker() {
     $("worker-size").textContent = !pending && worker.model_bytes ? bytes(worker.model_bytes) + " weights" :
       worker.rss_bytes ? bytes(worker.rss_bytes) + " RAM" : "";
   }
-  eject.hidden = pending || !inventory.can_eject;
+  eject.hidden = pending || worker === server || !inventory.can_eject;
   eject.disabled = ejecting || Boolean(busy);
   eject.dataset.model = model;
-  eject.title = busy ? "Stop generation before ejecting." : "Release " + modelName(model) + " from memory";
+  eject.title = busy ? "Stop generation before ejecting." : worker.shared ?
+    "Release Chat’s session. Other sessions keep the model loaded." : "Release " + modelName(model) + " from memory";
 }
 // Poll just the workers during startup. Avoid scanning model folders at this rate.
 async function trackLoad() {
@@ -185,7 +187,8 @@ function telemetry() {
   showWorker();
   const chat = current();
   const model = inventory.models.find(m => m.id === chat.model);
-  const worker = inventory.workers?.find(w => w.active === chat.model) || inventory;
+  const worker = inventory.workers?.find(w => w.active === chat.model) ||
+    inventory.server_workers?.find(w => w.active === chat.model) || inventory;
   const selectedActive = Boolean(model && worker.active === model.id &&
     Boolean(worker.ssd_active) === Boolean(chat.use_ssd));
   let status = worker.status;
@@ -202,13 +205,11 @@ function telemetry() {
   $("prompt-count").textContent = Number.isFinite(u.prompt_tokens) ? fmt.format(u.prompt_tokens) : "—";
   $("output-count").textContent = Number.isFinite(u.completion_tokens) ? fmt.format(u.completion_tokens) : "—";
   $("speed").textContent = last?.speed > 0 ? last.speed.toFixed(1) + " tok/s" : "—";
-  const settings = window.LMengineParams?.getModelParams("chat", chat.model);
+  const savedCtx = window.LMengineParams?.getModelParams("chat", chat.model)?.context_length;
+  const activeCtx = selectedActive && Number.isFinite(worker.active_ctx) ? worker.active_ctx : (savedCtx || inventory.default_ctx);
   const nativeCtx = model?.native_context;
-  const automatic = inventory.auto_context && model?.backend === "mlx" && settings?.max_tokens === -1;
-  const nextCtx = settings?.context_length || (automatic && nativeCtx) || inventory.default_ctx;
-  const activeCtx = selectedActive && Number.isFinite(worker.active_ctx) ? worker.active_ctx : nextCtx;
   $("runtime-ctx").textContent = activeCtx
-    ? `${fmt.format(activeCtx)}${nativeCtx && nativeCtx !== activeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
+    ? `${fmt.format(activeCtx)}${nativeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
     : (nativeCtx ? `Native ${fmt.format(nativeCtx)}` : "—");
   $("weights").textContent = bytes(selectedActive ? worker.model_bytes : null);
   $("memory-context-row").hidden = !(selectedActive && worker.context_bytes > 0);
@@ -453,21 +454,6 @@ function renderText(container, text) {
   container.style.whiteSpace = "pre-wrap";
   container.textContent = text;
 }
-function lengthNotice(msg) {
-  // Use the limits that applied when this reply ran. Later edits to the model's
-  // settings must not change the explanation on an old message.
-  const generated = msg.usage?.completion_tokens;
-  if (msg.outputCap > 0 && generated >= msg.outputCap) {
-    return "Output cap reached (" + fmt.format(msg.outputCap) + " tokens)";
-  }
-  const used = (msg.usage?.total_tokens ?? (msg.usage?.prompt_tokens + generated)) +
-    (msg.inference?.latent_steps || 0);
-  if (msg.contextWindow > 0 && used >= msg.contextWindow) {
-    return "Context window full (" + fmt.format(msg.contextWindow) + " tokens)";
-  }
-  if (msg.outputCap > 0 && !Number.isFinite(generated)) return "Output cap reached";
-  return "Generation stopped at a length limit";
-}
 function renderMessages() {
   const chat = current(), msgBox = $("messages");
   const transcript = $("transcript"), previousScroll = transcript.scrollTop;
@@ -508,7 +494,7 @@ function renderMessages() {
     }
     if (msg.error) status.push(msg.error);
     if (msg.stopped) status.push("Stopped");
-    if (msg.limited && !msg.pending) status.push(lengthNotice(msg));
+    if (msg.limited) status.push("Reached response limit");
     if (msg.usage && Number.isFinite(msg.usage.completion_tokens)) status.push(fmt.format(msg.usage.completion_tokens) + " tokens");
     if (msg.speed > 0) status.push(msg.speed.toFixed(1) + " tok/s");
     if (msg.prefill > 0) status.push(fmt.format(Math.round(msg.prefill)) + " prompt tok/s");
@@ -648,12 +634,12 @@ async function send() {
   let first, last;
   try {
     await settingsReady;
-    await chatParamsEditor?.pendingSave();
     const modelParams = { ...(window.LMengineParams?.getModelParams("chat", model) || {}) };
     const systemPrompt = chat.systemPrompt?.trim() ? chat.systemPrompt : (modelParams.system_prompt || "");
     delete modelParams.system_prompt;
     delete modelParams.use_ssd;
     delete modelParams.ram_budget_gb;
+    if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
     if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
     const sentAt = performance.now();
     awaitingResponse.add(chat.id);
@@ -667,8 +653,6 @@ async function send() {
       let problem; try { problem=JSON.parse(detail).error; } catch {}
       throw new Error((typeof problem==="string" ? problem : problem?.message) || detail.slice(0,300) || response.statusText);
     }
-    reply.outputCap = Number(response.headers?.get("X-LMEngine-Max-Tokens")) || modelParams.max_tokens;
-    reply.contextWindow = Number(response.headers?.get("X-LMEngine-Context")) || modelParams.context_length;
     await readEvents(response,event => {
       if (event.error) throw new Error(event.error.message || String(event.error));
       const delta=event.choices?.[0]?.delta || {};

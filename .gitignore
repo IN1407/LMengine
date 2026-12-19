@@ -1,5 +1,6 @@
 /.venv/
 /build/
+/log.txt
 /models/
 /LittleBit/
 /llama.cpp/
@@ -16,6 +17,7 @@
 *.onnx
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 .DS_Store
 .env
@@ -26,3 +28,11 @@ __pycache__/
 *.key
 
 /target/
+
+# Benchmarks, validation logs, and test code
+/IMPOSSIBLE.md
+/docs/optimization-results.md
+/docs/optimization-trials.csv
+/docs/variant-validation.md
+/tests/
+/tools/

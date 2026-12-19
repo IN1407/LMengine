@@ -6,10 +6,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import select
+import socket
 import sys
 import threading
 import time
+import uuid
 
+from . import tool_calls
+from .chat_format import ReplyDecoder, default_template, template_names
 from .modes import InferencePlan, RecurrentTransformer
 
 
@@ -39,11 +44,13 @@ def load(path, device="cpu", *, architecture=None, trust_pickle=False, trust_rem
     return model, config, backend
 
 
-def encode_messages(tokenizer, messages, *, chat_template_kwargs=None):
+def encode_messages(tokenizer, messages, *, chat_template_kwargs=None, tools=None):
     if getattr(tokenizer, "chat_template", None):
         from jinja2 import TemplateError
         try:
             kwargs = dict(chat_template_kwargs) if isinstance(chat_template_kwargs, dict) else {}
+            if tools:
+                kwargs["tools"] = tools
             ids = tokenizer.apply_chat_template(
                 messages, tokenize=True, add_generation_prompt=True, return_dict=False, **kwargs
             )
@@ -195,10 +202,15 @@ class ReferenceEngine:
         from .parameters import normalize_stop_sequences, truncate_messages
         if body.get("model", self.name) != self.name:
             raise ValueError(f"Available model: {self.name}")
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) and
-                m.get("role") in {"user", "assistant", "system"} and isinstance(m.get("content"), str) for m in messages):
-            raise ValueError("Expected text chat messages")
+        messages = tool_calls.messages_for_chat(body.get("messages"), render=True)
+        options = tool_calls.tool_options(body)
+        tools = options.get("tools", [])
+        choice = options.get("tool_choice", "auto")
+        if tools or any(m.get("tool_calls") or m["role"] == "tool" for m in messages):
+            template = default_template(getattr(self.tokenizer, "chat_template", ""))
+            if "tools" not in template_names(template) or tool_calls.OPEN not in template:
+                raise ValueError("This model's chat template has no supported function tool format")
+        calls = tool_calls.ToolStream(tools, parallel=options.get("parallel_tool_calls", True))
         raw_max_tokens = body.get("max_tokens", 512)
         if type(raw_max_tokens) is not int or (raw_max_tokens != -1 and raw_max_tokens < 1):
             raise ValueError("max_tokens must be -1 or a positive integer")
@@ -225,10 +237,13 @@ class ReferenceEngine:
                            repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
                            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty, seed=seed)
 
-        def count_fn(msgs):
-            return len(encode_messages(self.tokenizer, msgs, chat_template_kwargs=tpl_kwargs))
+        def encode(msgs):
+            return encode_messages(self.tokenizer, msgs, chat_template_kwargs=tpl_kwargs, tools=tools)
 
-        ctx = self.ctx - self.plan.latent_steps
+        limit = body.get("session_ctx", self.ctx)
+        if type(limit) is not int or not 0 < limit <= self.ctx:
+            raise ValueError("Invalid session context window")
+        ctx = limit - self.plan.latent_steps
         if ctx < 2:
             raise ValueError("Latent positions leave insufficient context for a prompt and reply")
         if overflow == "truncate":
@@ -236,10 +251,10 @@ class ReferenceEngine:
                        else max(1, min(512, ctx // 4)))
             ctx_limit = max(1, ctx - 1) if raw_max_tokens == -1 else max(1, ctx - reserve)
             limit = min(max_input, ctx_limit) if max_input is not None else ctx_limit
-            messages, _, _ = truncate_messages(messages, count_fn, limit)
-            ids = encode_messages(self.tokenizer, messages, chat_template_kwargs=tpl_kwargs)
+            messages, _, _ = truncate_messages(messages, lambda msgs: len(encode(msgs)), limit)
+            ids = encode(messages)
         else:
-            ids = encode_messages(self.tokenizer, messages, chat_template_kwargs=tpl_kwargs)
+            ids = encode(messages)
             if max_input is not None and len(ids) > max_input:
                 raise ValueError(
                     f"Prompt uses {len(ids)} tokens, exceeding max_input_tokens ({max_input}). "
@@ -255,8 +270,7 @@ class ReferenceEngine:
             raise ValueError(f"Prompt plus reply exceeds the {ctx}-position context limit")
         eos = getattr(self.tokenizer, "eos_token_ids", None) or getattr(self.tokenizer, "eos_token_id", None)
         eos_ids = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
-        from .chat_format import ReplyDecoder
-        decoder = ReplyDecoder(self.tokenizer, ids)
+        decoder = ReplyDecoder(self.tokenizer, ids, tools=bool(tools))
         generated, emitted, text, start, first = [], "", "", time.perf_counter(), None
         finish = "length"
         holdback = max((len(s) - 1 for s in stops), default=0)
@@ -286,14 +300,23 @@ class ReferenceEngine:
             safe_prefix = stable_text[:max(len(emitted), emit_limit)]
             if not safe_prefix.startswith(emitted):
                 raise ValueError("Tokenizer changed an already streamed prefix")
-            yield from decoder.deltas(safe_prefix, len(emitted))
+            for chunk in decoder.deltas(safe_prefix, len(emitted)):
+                yield from calls.feed(chunk)
             emitted = safe_prefix
+            if calls.done:
+                break
             if stop_idx is not None:
                 break
         # A truncated byte sequence cannot be completed after generation ends;
         # preserve the tokenizer's replacement character in the final output.
         if text.startswith(emitted) and text != emitted:
-            yield from decoder.deltas(text, len(emitted))
+            for chunk in decoder.deltas(text, len(emitted)):
+                yield from calls.feed(chunk)
+        yield from calls.finish()
+        if calls.count:
+            finish = "tool_calls"
+        elif choice == "required":
+            raise ValueError("The model did not generate the required function call")
         elapsed = time.perf_counter() - start
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(generated), "total_tokens": len(ids) + len(generated)}
         raw = {}
@@ -347,11 +370,17 @@ class ReferenceHandler(BaseHTTPRequestHandler):
             if not isinstance(stream, bool):
                 raise ValueError("stream must be a boolean")
             content, reasoning, usage, raw = "", "", None, None
+            calls = []
+            response = {"id": "chatcmpl-" + uuid.uuid4().hex, "created": int(time.time()),
+                        "model": self.server.engine.name}
             metadata = {}
+            first_output = None
             for chunk in self.server.engine.reply(body):
-                chunk["model"] = self.server.engine.name
+                delta = chunk["choices"][0]["delta"]
                 if stream:
+                    chunk.update(response, object="chat.completion.chunk")
                     if not started:
+                        delta["role"] = "assistant"
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-store")
@@ -360,9 +389,17 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
                     self.wfile.flush()
                 else:
+                    # A disconnected non-streaming caller cannot rely on a
+                    # failed write to release its session before generation ends.
+                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                        return
+                    if delta and first_output is None:
+                        first_output = time.time_ns() // 1_000_000
                     metadata.update({k: chunk[k] for k in ("inference", "timings", "thinking_prefix") if k in chunk})
-                    content += chunk["choices"][0]["delta"].get("content", "")
-                    reasoning += chunk["choices"][0]["delta"].get("reasoning_content", "")
+                    content += delta.get("content", "")
+                    reasoning += delta.get("reasoning_content", "")
+                    for call in delta.get("tool_calls", []):
+                        calls.append({k: v for k, v in call.items() if k != "index"})
                     usage = chunk.get("usage", usage)
                     raw = chunk.get("raw", raw)
                     finish = chunk["choices"][0]["finish_reason"]
@@ -371,9 +408,13 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 message = {"role": "assistant", "content": content}
+                if first_output is not None:
+                    metadata.setdefault("timings", {})["first_output_unix_ms"] = first_output
+                if calls:
+                    message.update(tool_calls=calls, content=content if content.strip() else None)
                 if reasoning:
                     message["reasoning_content"] = reasoning
-                self.json_reply(200, {"model": self.server.engine.name, "choices": [{"index": 0, "message": message,
+                self.json_reply(200, {**response, "object": "chat.completion", "choices": [{"index": 0, "message": message,
                                                   "finish_reason": finish}], "usage": usage,
                                       **metadata,
                                       **({"raw": raw} if raw else {})})

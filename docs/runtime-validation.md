@@ -104,9 +104,11 @@ for repeated passes or latent feedback. Use **Off** for ordinary generation.
   prefill chunk is bounded by both batch limits, context length and 512.
   The gateway reports active settings and effective values in `/api/models`.
 - The ordinary GGUF server retains continuous batching. The gateway controls
-  processes, settings and cancellation. Two active workers are allowed across
-  chat and Local server. A request with no reliable input or output bound gets
-  its own worker slot for the duration. There is no shared KV across models.
+  processes, settings and cancellation. Chat and Local server share a worker
+  for a matching model ID and compatible load settings. The scheduler counts
+  reservations across both panels. An unbounded GGUF request runs alone.
+  The MLX Qwen4 worker interleaves two sessions with separate KV caches and
+  random keys. Ejecting one panel releases only its claim on the weights.
 - PyTorch and MLX keep their framework loaders, caches, sampling and tensor
   operators. The Python gateway and browser remain compatible with the existing
   local API. The desktop GUI, shared library loading and CUDA build have not
@@ -129,7 +131,9 @@ load options, including attempts to override a pinned worker's inference mode.
 | `POST /api/folders` | Supply `{"action":"add","path":"~/Models"}` or use `remove` with a saved path |
 | `GET /api/models` | Check model IDs, existing features, chat formatting, packing actions, optimization profiles, worker status and queue |
 | `GET /api/chat/runtime` | Check chat workers and queue without scanning the library. MLX reports completed and total weight bytes in `load_progress` during loading |
-| `POST /api/chat/eject` | Supply `{"model":"gguf/example.gguf"}` to release the idle primary chat worker. Active requests and changed model IDs return HTTP 409 |
+| `POST /api/chat/eject` | Supply `{"model":"gguf/example.gguf"}` to release the idle primary chat session. Active Chat requests and changed model IDs return HTTP 409 |
+| `GET /api/server` | Return API status, worker identity, sharing state, queue and recent request metadata |
+| `GET /api/server/log?request=ID` | Inspect an active or recent request and response in memory. Expired entries return HTTP 404 |
 | `POST /api/variants` | Supply `{"model":"gguf/example.gguf","features":["loop","coconut","littlebit"]}` to create or reuse a variant. Include `"action":"preview"` to check compatibility and see which features are present first |
 | `POST /api/littlebit` | Supply `{"model":"gguf/example.gguf"}` to start or reuse an export, or `{"action":"cancel"}` to cancel |
 | `GET /api/littlebit` | Read progress and the resulting model ID or an error |

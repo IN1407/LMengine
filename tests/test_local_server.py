@@ -24,6 +24,8 @@ def free_port():
 class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/apply-template":
+            self.server.template_input = body
         if self.path in ("/apply-template", "/tokenize"):
             self.send_response(200)
             self.end_headers()
@@ -111,6 +113,59 @@ class ServerTests(unittest.TestCase):
         self.service.load(self.model.id)
         self.wait_for("ready")
 
+    def test_tools_reach_native_worker_and_prompt_counter(self):
+        self.start_loaded()
+        tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+        data = dict(messages=[{"role": "user", "content": "Look it up"}], tools=[tool],
+                    tool_choice="auto", parallel_tool_calls=False, max_input_tokens=100,
+                    max_completion_tokens=40)
+        status, reply = self.request("POST", "/v1/chat/completions", data)
+        self.assertEqual(status, 200, reply)
+        for key in ("tools", "tool_choice", "parallel_tool_calls"):
+            self.assertEqual(self.upstream.payload[key], data[key])
+            self.assertEqual(self.upstream.template_input[key], data[key])
+        self.assertEqual(self.upstream.payload["max_tokens"], 40)
+        call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        data["messages"] += [{"role": "assistant", "content": None, "tool_calls": [call]},
+                             {"role": "tool", "tool_call_id": "call_1",
+                              "content": [{"type": "text", "text": "green"}]}]
+        status, reply = self.request("POST", "/v1/chat/completions", data)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.upstream.payload["messages"][-2]["tool_calls"], [call])
+        self.assertEqual(self.upstream.payload["messages"][-1],
+                         {"role": "tool", "tool_call_id": "call_1", "content": "green"})
+
+    def test_qwen4_client_effort_overrides_saved_thinking(self):
+        self.model = web.Model("mlx/q", "Q", "mlx", Path(self.temp.name), architecture="qwen4_moe")
+        self.owner.library = {self.model.id: self.model}
+        self.owner.settings.set_model_params("server", self.model.id, {"temperature": 0.1, "max_tokens": -1})
+        self.start_loaded()
+        def send(**params):
+            status, result = self.request("POST", "/v1/chat/completions",
+                                          dict(messages=[{"role": "user", "content": "Hello"}], **params))
+            self.assertEqual(status, 200, result)
+            return self.upstream.payload
+        default = send()
+        self.assertEqual(default["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertEqual(default["temperature"], 0.1)
+        self.assertEqual(default["top_k"], 20)
+        self.owner.settings.set_model_params("server", self.model.id,
+                                             {"enable_thinking": True, "max_tokens": -1}, replace=True)
+        off = send(reasoning_effort="none", max_completion_tokens=80)
+        self.assertEqual(off["max_tokens"], 80)
+        self.assertEqual(off["chat_template_kwargs"], {"enable_thinking": False, "reasoning_effort": "off"})
+        self.assertEqual(off["temperature"], 0.7)
+        self.assertEqual(send()["chat_template_kwargs"]["reasoning_effort"], "high")
+        self.assertEqual(send(chat_template_kwargs={"enable_thinking": False})["chat_template_kwargs"],
+                         {"enable_thinking": False, "reasoning_effort": "off"})
+        for level, expected in (("minimal", "low"), ("medium", "low"), ("max", "xhigh"), ("high", "high")):
+            options = send(reasoning_effort=level, chat_template_kwargs={"enable_thinking": True})
+            self.assertEqual(options["chat_template_kwargs"], {"enable_thinking": True, "reasoning_effort": expected})
+        status, _ = self.request("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "high", "enable_thinking": False})
+        self.assertEqual(status, 400)
+
     def wait_for(self, state):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
@@ -163,6 +218,89 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/v1/chat/completions",
                                       {"messages": [{"role": "user", "content": "default"}]})[0], 200)
 
+    def test_shared_cold_start_and_independent_release(self):
+        self.load_gate.clear()
+        self.service.start(free_port())
+        self.service.load(self.model.id)
+        self.wait_until(lambda: self.service.engine.worker)
+        worker = self.service.engine.worker
+        with ThreadPoolExecutor(1) as pool:
+            chat = pool.submit(self.owner.select, self.model)
+            try:
+                self.wait_until(lambda: self.owner.worker)
+                self.assertIs(self.owner.worker, worker)
+                self.assertFalse(chat.done())
+                self.service.unload()
+                self.assertFalse(worker.stopped)
+            finally:
+                self.load_gate.set()
+            self.assertIs(chat.result(), worker)
+        self.service.load(self.model.id)
+        self.wait_for("ready")
+        self.assertIs(self.service.loaded_worker(), worker)
+        self.assertTrue(self.service.status()["shared"])
+        self.owner.eject_chat(self.model.id)
+        self.assertFalse(worker.stopped)
+        self.assertEqual(self.complete(self.model, "still running")[0], 200)
+        self.service.unload()
+        self.assertTrue(worker.stopped)
+
+    def test_conflicting_reload_preserves_shared_model_and_settings(self):
+        self.start_loaded()
+        worker = self.service.loaded_worker()
+        self.addCleanup(self.owner.shutdown)
+        self.assertIs(self.owner.select(self.model), worker)
+        previous = self.owner.settings.get_model_params("server", self.model.id)
+        with self.assertRaises(ServerError) as failure:
+            self.service.load(self.model.id, params={"context_length": 1024})
+        self.assertEqual(failure.exception.status_code, 409)
+        self.assertEqual(self.owner.settings.get_model_params("server", self.model.id), previous)
+        self.assertIs(self.service.loaded_worker(), worker)
+        self.assertFalse(worker.stopped)
+        self.assertEqual(self.complete(self.model, "still shared")[0], 200)
+
+    def test_chat_and_server_share_capacity_and_log_access_is_private(self):
+        self.start_loaded()
+        worker = self.service.loaded_worker()
+        worker.parallel = 2
+        worker.independent_contexts = True
+        gate = self.upstream.gates["private A"] = threading.Event()
+        with ThreadingHTTPServer(("127.0.0.1", 0), web.Handler) as gateway, ThreadPoolExecutor(2) as pool:
+            gateway.engine = self.owner
+            thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+            thread.start()
+            try:
+                first = pool.submit(self.complete, self.model, "private A", stream=True)
+                self.wait_until(lambda: self.upstream.arrivals)
+                second = pool.submit(self.complete, self.model, "private B", gateway.server_port)
+                self.assertEqual(second.result(timeout=3)[0], 200)
+                self.assertIs(self.owner.worker, worker)
+                self.assertFalse(first.done())
+                gate.set()
+                self.assertEqual(first.result()[0], 200)
+                self.wait_until(lambda: len(self.owner.request_log.history) == 2)
+                data = self.request("GET", "/api/server", port=gateway.server_port)[1]
+                entries = data["log"]["entries"]
+                self.assertEqual({r["scope"] for r in entries}, {"chat", "server"})
+                for row in entries:
+                    self.assertEqual(row["requested"], row["model"])
+                    self.assertEqual(row["state"], "done")
+                    self.assertLessEqual(row["received"], row["first"])
+                    self.assertLessEqual(row["first"], row["ended"])
+                    path = "/api/server/log?request=" + row["id"]
+                    self.assertEqual(self.request("GET", path)[0], 404)
+                    raw = self.request("GET", path, port=gateway.server_port)[1]
+                    self.assertIn("private A" if row["scope"] == "server" else "private B", raw["request"])
+                    self.assertIn("hello", raw["response"])
+                self.assertNotIn("private", self.owner.request_log.path.read_text())
+                self.service.stop()
+                self.assertFalse(worker.stopped)
+            finally:
+                gate.set()
+                gateway.shutdown()
+                thread.join()
+                self.owner.shutdown()
+
     def test_busy_worker_queues_in_order_without_blocking_other_model(self):
         self.start_loaded()
         self.service.load(self.second.id)
@@ -188,7 +326,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual([second.result()[0], third.result()[0]], [200, 200])
         self.assertEqual([p for _, p in self.upstream.arrivals], ["first", "independent", "second", "third"])
 
-    def test_native_batch_admission_requires_multi_mode_and_context_space(self):
+    def test_native_batch_admission_depends_on_context_space_even_with_one_model(self):
         self.start_loaded()
         self.service.engine.worker.parallel = 2
         self.owner.scheduler.max_waiting = 0
@@ -198,7 +336,7 @@ class ServerTests(unittest.TestCase):
             try:
                 first = pool.submit(self.complete, self.model, "long", **bounds)
                 self.wait_until(lambda: self.upstream.arrivals)
-                self.assertEqual(self.complete(self.model, "single", **bounds)[0], 429)
+                self.assertEqual(self.complete(self.model, "single", **bounds)[0], 200)
                 self.service.load(self.second.id)
                 self.wait_for("ready")
                 self.assertEqual(self.complete(self.model, "unknown")[0], 429)
@@ -206,7 +344,7 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(self.complete(self.model, "fits", **bounds)[0], 200)
                 self.assertFalse(first.done())
                 self.service.unload(self.second.id)
-                self.assertEqual(self.complete(self.model, "back to single", **bounds)[0], 429)
+                self.assertEqual(self.complete(self.model, "back to single", **bounds)[0], 200)
             finally:
                 gate.set()
             self.assertEqual(first.result()[0], 200)

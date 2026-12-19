@@ -41,3 +41,23 @@
 .server-worker-select:hover strong { color:#6cc8ff }
 #server-scheduler { font-variant-numeric:tabular-nums }
 @media (max-width:600px) { .server-metrics { gap:16px } }
+.server-log .server-heading { align-items:center; margin-bottom:14px }
+#server-log-title { margin-bottom:0 !important }
+#server-raw[aria-pressed="true"] { background:#193f61; border-color:#69bdff; color:#d5efff }
+#server-log, #server-dialog #server-raw-output {
+  max-height:clamp(230px,49vh,500px); min-height:110px; overflow:auto; overscroll-behavior:contain;
+  background:#06111d; color:#98b4cc; padding:14px 16px; margin:0; border:1px solid #29455e;
+  border-radius:10px; font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; overflow-wrap:anywhere;
+  scrollbar-color:#335472 #091625; scrollbar-gutter:stable;
+}
+#server-log article + article { margin-top:16px; border-top:1px solid #21374d; padding-top:16px }
+#server-log .log-state { color:#77caff; text-transform:uppercase; letter-spacing:.06em; margin-right:12px }
+#server-log .log-state[data-state="done"] { color:#68dfbc }
+#server-log .log-state[data-state="error"] { color:#ff908e }
+#server-log .log-state[data-state="cancelled"] { color:#efbb79 }
+.log-model { white-space:pre-wrap; color:#d7e9f7; margin:7px 0 10px }
+.log-times { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); color:#bbdbf5 }
+.log-times b { font:500 11px/1.6 system-ui,sans-serif; color:#7ba3c4; display:block }
+.log-preview { border-left:2px solid #336081; padding-left:10px; margin-top:10px; white-space:pre-wrap; overflow:hidden; max-height:5em }
+#server-raw-request { display:block; width:100%; margin:6px 0 12px; border-radius:8px; color:#d0e6f8; background:#0a1827; border:1px solid #35536f; padding:9px }
+#server-dialog #server-log-note { font-size:12px; margin:10px 0 0 }

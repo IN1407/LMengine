@@ -110,7 +110,7 @@ class CoconutEngine:
                     + "\nAssistant JSON:\n")
             return self.tokenizer.encode(text, add_special_tokens=True)
 
-        ctx_cap = min(self.ctx, 57344)
+        ctx_cap = min(self.ctx, 57344, body.get("session_ctx", self.ctx))
         if overflow == "truncate":
             reserve = (raw_max_tokens if 0 < raw_max_tokens < ctx_cap - 1
                        else max(1, min(512, ctx_cap // 4)))

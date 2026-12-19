@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 import sys
+import time
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -269,14 +270,19 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
         tokenizer = provider.tokenizer
         if tokenizer is None:
             raise ValueError("Model tokenizer is still loading; retry shortly")
+        tools = handler.body.get("tools")
+        if tools and not getattr(tokenizer, "has_tool_calling", False):
+            raise ValueError("This MLX tokenizer has no supported function tool format")
         if getattr(tokenizer, "has_chat_template", bool(getattr(tokenizer, "chat_template", None))):
             from jinja2 import TemplateError
+            from .tool_calls import messages_for_chat
             cli_tpl = dict(getattr(provider.cli_args, "chat_template_args", None) or {})
             req_tpl = handler.body.get("chat_template_kwargs")
             if isinstance(req_tpl, dict):
                 cli_tpl.update(req_tpl)
             try:
-                ids = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True, **cli_tpl)
+                ids = tokenizer.apply_chat_template(messages_for_chat(messages, render=True),
+                    tools=tools, add_generation_prompt=True, tokenize=True, **cli_tpl)
             except TemplateError as error:
                 raise ValueError(f"The model's chat template rejected these messages: {error}") from error
             return len(ids)
@@ -292,6 +298,10 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
     def guarded_handle_completion(handler, request, stop_words):
         if getattr(request, "request_type", None) == "chat" and isinstance(getattr(request, "messages", None), list):
             body = getattr(handler, "body", {}) or {}
+            limit_ctx = body.get("session_ctx", ctx_size)
+            if limit_ctx is not None and (type(limit_ctx) is not int or limit_ctx < 1 or
+                                          (ctx_size and limit_ctx > ctx_size)):
+                return send_json_error(handler, 400, "Invalid session context window")
             max_input = body.get("max_input_tokens")
             overflow = body.get("overflow_policy", "error")
             if max_input is not None and (type(max_input) is not int or max_input < 1):
@@ -300,21 +310,21 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
             if overflow not in ("error", "truncate"):
                 send_json_error(handler, 400, "overflow_policy must be 'error' or 'truncate'")
                 return
-            check_needed = max_input is not None or ctx_size is not None or overflow == "truncate"
+            check_needed = max_input is not None or limit_ctx is not None or overflow == "truncate" or body.get("tools")
             if check_needed:
                 try:
                     prompt_tokens = count_prompt_tokens(handler, request.messages)
                     limit = None
                     if overflow == "truncate":
-                        if max_input is not None and ctx_size is not None:
-                            limit = min(max_input, max(1, ctx_size - 1))
+                        if max_input is not None and limit_ctx is not None:
+                            limit = min(max_input, max(1, limit_ctx - 1))
                         elif max_input is not None:
                             limit = max_input
-                        elif ctx_size is not None:
+                        elif limit_ctx is not None:
                             raw_max = int(handler.max_tokens)
-                            reserve = (max(1, min(512, ctx_size // 4)) if raw_max >= ctx_size
-                                       else min(raw_max, max(1, ctx_size - 1)))
-                            limit = max(1, ctx_size - reserve)
+                            reserve = (max(1, min(512, limit_ctx // 4)) if raw_max >= limit_ctx
+                                       else min(raw_max, max(1, limit_ctx - 1)))
+                            limit = max(1, limit_ctx - reserve)
                         if limit is not None and prompt_tokens > limit:
                             kept, _, prompt_tokens = truncate_messages(
                                 request.messages,
@@ -328,12 +338,12 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
                                 f"Prompt uses {prompt_tokens} tokens, exceeding max_input_tokens ({max_input}). "
                                 f"Shorten the prompt or switch overflow_policy to 'truncate'."
                             )
-                    if ctx_size is not None:
-                        if prompt_tokens >= ctx_size:
+                    if limit_ctx is not None:
+                        if prompt_tokens >= limit_ctx:
                             raise ValueError(
-                                f"Prompt uses {prompt_tokens} tokens, reaching or exceeding context_length ({ctx_size})."
+                                f"Prompt uses {prompt_tokens} tokens, reaching or exceeding context_length ({limit_ctx})."
                             )
-                        remaining = max(1, ctx_size - prompt_tokens)
+                        remaining = max(1, limit_ctx - prompt_tokens)
                         if handler.max_tokens > remaining:
                             handler.max_tokens = remaining
                 except ValueError as error:
@@ -343,11 +353,14 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
 
     def traced_generate(generator, *args, **kwargs):
         trace_state.raw = None
+        trace_state.first_output = None
         ctx, responses = original_generate(generator, *args, **kwargs)
         tokenizer = generator.model_provider.tokenizer
         def tracked():
             tokens = []
             for response in responses:
+                if trace_state.first_output is None:
+                    trace_state.first_output = time.time_ns() // 1_000_000
                 tokens.append(response.token)
                 yield response
             trace_state.raw = raw_trace(tokenizer, ctx.prompt, tokens)
@@ -357,6 +370,8 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
         result = original_response(handler, *args, **kwargs)
         finish = kwargs.get("finish_reason", args[1] if len(args) > 1 else None)
         raw = getattr(trace_state, "raw", None)
+        if finish is not None and not handler.body.get("stream") and getattr(trace_state, "first_output", None):
+            result.setdefault("timings", {})["first_output_unix_ms"] = trace_state.first_output
         if handler.body.get("include_raw") and finish is not None and raw is not None:
             result["raw"] = raw
         return result

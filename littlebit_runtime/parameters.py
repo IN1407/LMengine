@@ -66,6 +66,7 @@ GENERATION_KEYS = frozenset({
     "seed",
     "stop",
     "enable_thinking",
+    "reasoning_effort",
 })
 
 ALL_PARAM_KEYS = LOAD_KEYS | GENERATION_KEYS
@@ -196,6 +197,8 @@ def validate_param_value(key: str, value):
         return _require_choice(key, value, FLASH_ATTN_VALUES)
     if key in ("kv_offload", "ctx_shift", "use_ssd", "enable_thinking"):
         return _require_bool(key, value)
+    if key == "reasoning_effort":
+        return _require_choice(key, value, ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"))
     if key in ("cache_type_k", "cache_type_v"):
         return _require_choice(key, value, CACHE_TYPES)
     if key == "kv_bits":
@@ -276,9 +279,23 @@ def split_load_options(params: dict | None, default_ctx: int) -> tuple[int, bool
     return effective_ctx, use_ssd, ram_budget_gb, extra
 
 
+def request_defaults(saved: dict | None, body: dict) -> dict:
+    """Resolve equivalent client controls before inheriting per-model defaults."""
+    defaults = dict(saved or {})
+    nested = body.get("chat_template_kwargs")
+    if not isinstance(nested, dict):
+        nested = {}
+    if any(body.get(k) is not None or nested.get(k) is not None for k in ("enable_thinking", "reasoning_effort")):
+        defaults.pop("reasoning_effort", None)
+        defaults.pop("enable_thinking", None)
+    if body.get("max_completion_tokens") is not None:
+        defaults.pop("max_tokens", None)
+    return defaults
+
+
 def merge_chat_and_request(saved: dict | None, body: dict) -> dict:
     """Merge per-model saved settings with an explicit request body (request wins)."""
-    merged = dict(saved or {})
+    merged = request_defaults(saved, body)
     for key in ALL_PARAM_KEYS:
         if key in body and body[key] is not None:
             merged[key] = validate_param_value(key, body[key])
@@ -467,6 +484,9 @@ def truncate_messages(messages: list[dict], count_tokens, limit: int) -> tuple[l
     # leaving an orphan leading assistant message before a user turn.
     smallest_tokens = None
     for start in range(1, len(tail)):
+        # A user request, its calls and all their results form one agent turn.
+        if tail[start]["role"] == "tool" or tail[start].get("tool_calls"):
+            continue
         if (
             tail[start].get("role") == "assistant"
             and start < len(tail) - 1
@@ -480,6 +500,8 @@ def truncate_messages(messages: list[dict], count_tokens, limit: int) -> tuple[l
         if start == len(tail) - 1:
             smallest_tokens = tokens
 
+    if tail[-1]["role"] == "tool" or tail[-1].get("tool_calls"):
+        raise ValueError("The latest tool exchange exceeds max_input_tokens. Shorten the tool result or raise the limit.")
     if smallest_tokens is None:
         smallest_tokens = count_tokens(prefix + [tail[-1]])
     raise ValueError(

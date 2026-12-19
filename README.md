@@ -188,10 +188,10 @@ that require custom Coconut code are disabled in added folders.
 
 Send a message to load a model into memory. The bar under the selector tracks
 weight bytes as MLX loads them. Other backends show an activity bar while
-starting. Use **Stop** to cancel a load or reply. When the chat worker is idle,
-click **Eject** next to its name to release its memory. Your chat, settings and
-model files stay in place. The next message loads the selected model again.
-Models loaded separately in **Local server** have their own **Unload** buttons.
+starting. Use **Stop** to cancel a load or reply. **Eject** releases an idle
+Chat session. **Unload** releases a model in **Local server**. When both use
+the same model, the weights stay in memory until both release it. Your chat,
+settings and model files stay in place.
 
 ### Inference modes
 
@@ -317,7 +317,7 @@ server**) to set per-model overrides saved in `models/.lmengine-settings.json`:
 - **Context & token limits**: `context_length` (shows native model context
   alongside active context), `max_input_tokens`, `overflow_policy` (`error` vs
   rolling `truncate` preserving system prompts and the latest message),
-  `max_tokens` (`-1` removes the separate output cap), `n_keep`, and `enable_thinking`.
+  `max_tokens` (`-1` for unlimited), `n_keep`, and `enable_thinking`.
 - **Sampling & penalties**: `temperature`, `top_p`, `top_k`, `min_p`,
   `typical_p`, `seed`, `stop`, `repeat_penalty`, `repeat_last_n`,
   `presence_penalty`, `frequency_penalty`, DRY, XTC, and Mirostat.
@@ -347,7 +347,7 @@ Supported endpoints:
 | --- | --- | --- |
 | GET | `/v1/models` | Lists all explicitly loaded, ready API models |
 | GET | `/health` | Reports API readiness and scheduler activity |
-| POST | `/v1/chat/completions` | Text chat with ordinary JSON or streaming replies |
+| POST | `/v1/chat/completions` | Text and function tools with JSON or streaming replies |
 
 ```sh
 curl http://127.0.0.1:1234/v1/models
@@ -358,22 +358,87 @@ curl http://127.0.0.1:1234/v1/chat/completions \
 ```
 
 The listener binds only to `127.0.0.1` and starts disabled on each app restart.
-Responses, embeddings, image input, and tool calling are not implemented by
-this chat endpoint.
+Choose **OpenAI Chat Completions** in the client. The Responses API, embeddings
+and image input are unavailable.
+
+### Using an agent or coding assistant
+
+Use `http://127.0.0.1:1234/v1` as the base URL and copy the **entire** model ID
+from `/v1/models`, including any slashes. Enable function tools in the client.
+For example, [OpenCode](https://opencode.ai/docs/providers/) accepts a custom
+OpenAI-compatible provider with `settings.baseURL`. [Continue](https://docs.continue.dev/customize/model-providers/top-level/openai)
+uses `provider: openai` and `apiBase`. Set `useResponsesApi: false` if the client
+would otherwise use Responses.
+
+1. The client sends `tools` with function names, descriptions and parameter schemas.
+   LMengine includes them in the model's chat template and prompt token count.
+2. Look for `choices[0].message.tool_calls` or indexed `delta.tool_calls` in a
+   stream. Assemble streamed calls by index and parse the JSON string in
+   `function.arguments`. The finish reason is `tool_calls`.
+3. The client validates the arguments, obtains any permissions and executes
+   approved tools. LMengine never executes them. Append the assistant message,
+   including its calls and any `reasoning_content`, then one `role: "tool"`
+   message per result with the matching `tool_call_id` and text `content`.
+   Send this history to the same endpoint for the next step.
+
+Tool support depends on the checkpoint and worker. The Qwen4 MLX worker
+recognizes Qwen function tags and JSON calls wrapped in `<tool_call>` tags.
+It emits each call once it is complete. Use `parallel_tool_calls: false` for a
+single call or `tool_choice: "none"` for a text reply. A required or named call
+raises an error if this worker cannot produce it. Ordinary GGUF and MLX models
+use their native server's tool support. Recurrent GGUF and the custom Coconut
+checkpoint worker do not support tools.
+
+### Qwen4 reasoning
+
+In **Chat → Parameters** or **Local server**, find **Prompt & Reasoning**.
+LMengine defaults to **Low** for Qwen4. Choose **Off** for direct answers,
+or **High** or **Extra high** for more reasoning. This setting is independent
+for each model and panel. Low still allows lengthy reasoning.
+
+Clients can send `reasoning_effort` as `off`, `low`, `high` or `xhigh`.
+`none` maps to `off`, `minimal` and `medium` map to `low`, and `max` maps to
+`xhigh`. The legacy `enable_thinking` switch and `chat_template_kwargs` also work.
+If a client omits the effort field when you select Off, set **Off** in Local
+server. Explicit request settings take precedence over saved settings.
+Omitted sampling settings follow [Qwen4's recommendations](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+Both `max_completion_tokens` and `max_tokens` cover reasoning, calls and the answer.
+
+### Sharing one model across chats and applications
+
+Choose the same model ID in Chat and **Local server**. If Chat already has it
+loaded, select **Use loaded model** to make it available over the API. If the
+API loaded it first, send a message in Chat to use the resident weights.
+Simultaneous loads also share one startup. Each request has its own messages,
+generation state and KV context. API clients send their history with each turn.
+Different conversations can use different sampling settings and token limits.
+
+Use matching load settings, including hardware placement and optimization.
+A fixed-size worker can serve a smaller context. For a larger one, release it
+in the other panel before reloading. MLX grows KV memory on demand up to each
+session's limit. Different model IDs, including feature variants, load separately.
+
+LMengine admits up to two concurrent sessions on one MLX model. The Qwen4
+worker interleaves decoding steps. Other MLX models use their backend's
+batching support and may run sequentially. Native GGUF can batch two requests
+when their combined input and output limits fit in the worker's context.
+For example, two requests limited to 1,536 input and 512 output tokens each
+fit a 4,096-token context. Set positive `max_input_tokens` and `max_tokens`
+to enable this. Unbounded GGUF requests and backends with a single generation
+slot run sequentially using the resident weights.
 
 ### Running two models
 
 In **Local server**, select another installed model and press **Load second
 model**. Both stay available on the same port. Send the exact `model` ID from
 `/v1/models` with each request. Omitting it works only when one model is ready.
-Select a worker to see its settings and memory use. **Unload** cancels only
-that model's work. **Stop server** releases both API workers and closes the port.
+Select a worker to see its settings and memory use. **Unload** cancels that
+model's API work. **Stop server** releases all API sessions and closes the port.
 
 In web chat, start a reply, open **New conversation**, choose another model
 and send a message. Both replies can stream at once. The stop button affects
-the current conversation. Chat releases its temporary second worker when that
-reply finishes. API workers stay separate from chat, so each loaded copy needs
-memory for its weights and context.
+the current conversation. Chat releases its temporary second session when that
+reply finishes.
 
 LMengine switches to **Multi-model** automatically when two distinct models
 are active and returns to single-model scheduling when one remains. The
@@ -383,13 +448,20 @@ at a time across chat and the API. Requests wait in arrival order for their
 worker while other models can make progress. Up to 16 requests can wait.
 A full queue returns HTTP 429 and a five-minute queue timeout returns HTTP 503.
 
-In multi-model mode, native GGUF API workers can continuously batch two
-requests within one shared KV cache. Set positive `max_input_tokens` and
-`max_tokens` in server settings or on each request. For example, two requests
-limited to 1,536 input and 512 output tokens each fit a 4,096-token context.
-Requests without both limits get the worker to themselves. Chat, InferSSD,
-MLX, experimental GGUF, BasinKV and Python workers run one request per worker. Different models always
-use separate weights and KV caches.
+### Request log
+
+Scroll to the bottom of **Local server** for live Chat and API requests and
+the last 100 completions. Each entry shows the selected and actual model,
+status, local receipt time, first output and end time. Streaming starts with
+the first content, reasoning or tool delta. For JSON replies, the terminal
+labels estimates and shows response receipt when first-token timing is unavailable.
+
+**Raw** lets you inspect request JSON and response JSON or streamed events.
+Raw data stays in memory for active requests and the last 24 completions,
+up to 256 KiB per request and per response. It expires on restart.
+The workspace appends UTC timing and model metadata to `log.txt` in the
+project root, or in the selected models directory when using a custom root.
+It omits message bodies and trims the oldest entries at 5 MiB.
 
 ## LittleBit and native tools
 
@@ -470,14 +542,8 @@ Rust and compatibility commands, CPU and Metal numerical checks, and live
 browser and API tests. Some tests require the corresponding source checkouts,
 builds, optional dependencies and Apple GPU. No weights are bundled.
 
-Chats and drafts are saved in this browser's local storage. Web chat defaults to
-512 output tokens. Set **Max output tokens** to `-1` to let the model finish
-within the available context. The prompt, thinking and answer share that window.
-For MLX, leaving **Context window** blank with `-1` uses the model's native window
-when known. Memory use grows with the sequence. An explicit **Context window**
-or `--ctx-size` takes precedence. Other backends keep their configured window.
-Local server chooses the window at load time, so a request cannot resize a
-running API model.
+Chats and drafts are saved in this browser's local storage. By default, web chat
+caps replies at 512 generated tokens unless adjusted in **Parameters** (`max_tokens`).
 Switching models sends conversation text using the new model's tokenizer and
 template. Sequential chat keeps one worker resident.
 Memory readings describe runtime allocations and process RAM, not GGUF file size.

@@ -302,7 +302,9 @@ class WorkerCommandAndReloadTests(unittest.TestCase):
                 # MLX options produce --ctx-size, --prefill-step-size, --kv-bits.
                 engine.select(mlx_model, load_options={"context_length": 2048, "ubatch_size": 512, "kv_bits": 4})
                 mlx_cmd = commands[-1]
-                for flag in ("--ctx-size", "2048", "--prefill-step-size", "512", "--kv-bits", "4"):
+                # MLX grows the cache per session up to the shared worker's native limit.
+                self.assertEqual(engine.session_ctx, 2048)
+                for flag in ("--ctx-size", str(mlx_model.native_context), "--prefill-step-size", "512", "--kv-bits", "4"):
                     self.assertIn(flag, mlx_cmd)
                 engine.shutdown()
 
@@ -314,7 +316,7 @@ class GatewayAndServerParamsTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         gguf_path = self.root / "demo.gguf"
         _write_minimal_gguf(gguf_path, context_length=8192)
-        self.engine = web.Engine(self.root, "cpu")
+        self.engine = web.Engine(self.root, "cpu", 4096)
         self.model = self.engine.library["gguf/demo.gguf"]
         self.upstream_requests = []
         parent = self
@@ -399,32 +401,6 @@ class GatewayAndServerParamsTests(unittest.TestCase):
             return res.status, raw
         finally:
             conn.close()
-
-    def test_unlimited_mlx_uses_native_window_unless_explicitly_configured(self):
-        mlx = web.Model("mlx/test", "test", "mlx", self.root, native_context=32768, architecture="qwen4_moe")
-        self.engine.library[mlx.id] = mlx
-        params = {"max_tokens": -1, "overflow_policy": "truncate"}
-        self.assertEqual(self.engine.load_options(self.model, params), {})  # GGUF reserves its cache at load.
-        with tempfile.TemporaryDirectory() as tmp:
-            explicit = web.Engine(Path(tmp), "cpu", 4096)
-            self.assertEqual(explicit.load_options(mlx, params), {})
-            explicit.shutdown()
-        status, _ = self._call("POST", "/api/settings", {
-            "scope": "chat", "model": mlx.id, "params": params, "apply": True,
-        })
-        self.assertEqual(status, 200)
-        loaded = self.engine.worker
-        self.assertEqual(loaded.ctx, 32768)
-        request = {"model": mlx.id, "messages": [{"role": "user", "content": "hello"}]}
-        for overrides, window, cap in (({}, 32768, -1), ({"context_length": 2048}, 2048, -1),
-                                       ({"max_tokens": 11}, 4096, 11)):
-            status, result = self._call("POST", "/v1/chat/completions", dict(request, **overrides))
-            self.assertEqual(status, 200, result)
-            self.assertEqual(self.engine.worker.ctx, window)
-            self.assertEqual(self.upstream_requests[-1][1]["max_tokens"], cap)
-            if not overrides:
-                self.assertIs(self.engine.worker, loaded)
-        self.assertEqual(self.engine.settings.get_model_params("chat", mlx.id), params)
 
     def test_eject_only_idle_chat_worker_and_reload_on_next_request(self):
         model = {"model": self.model.id}
@@ -941,7 +917,6 @@ function findButton(root, text) {
   findControl(chatMount, 'system_prompt').value = 'Model default instructions';
   findControl(chatMount, 'context_length').value = '2048';
   findControl(chatMount, 'max_input_tokens').value = '1024';
-  findControl(chatMount, 'max_tokens').value = '-1';
   findControl(chatMount, 'overflow_policy').value = 'truncate';
   findControl(chatMount, 'temperature').value = '0.25';
   await findButton(chatMount, 'Save parameters').dispatch('click');
@@ -960,10 +935,6 @@ function findButton(root, text) {
   assert.strictEqual(sent1.messages[0].content, 'Model default instructions');
   assert.strictEqual(sent1.context_length, 2048);
   assert.strictEqual(sent1.max_input_tokens, 1024);
-  assert.strictEqual(sent1.max_tokens, -1);
-  assert.match(vm.runInContext('lengthNotice({outputCap:-1,contextWindow:2048,usage:{prompt_tokens:400,completion_tokens:1648}})', context), /Context window full/);
-  assert.match(vm.runInContext('lengthNotice({outputCap:10,contextWindow:2048,usage:{completion_tokens:10}})', context), /Output cap reached/);
-  assert.match(vm.runInContext('lengthNotice({outputCap:20,contextWindow:100,usage:{total_tokens:99,completion_tokens:5},inference:{latent_steps:1}})', context), /Context window full/);
   assert.strictEqual(sent1.overflow_policy, 'truncate');
   assert.strictEqual(sent1.temperature, 0.25);
   assert.strictEqual(sent1.include_raw, true);

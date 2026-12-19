@@ -8,6 +8,9 @@ KV cache as the prompt and subsequent ordinary tokens.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import secrets
+import threading
 from pathlib import Path
 
 import mlx.core as mx
@@ -114,17 +117,24 @@ def load_decoder(path, overlay=None):
 
 
 def serve_modes(args, plan):
-    from mlx_lm.sample_utils import make_logits_processors, make_sampler
+    from mlx_lm.sample_utils import make_logits_processors, apply_top_p, apply_min_p, apply_top_k
     from .reference import ReferenceEngine, serve_engine
 
     class MLXEngine(ReferenceEngine):
-        def generate(self, ids, *, max_tokens, temperature, top_p, top_k, min_p,
-                     repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty,
-                     seed, eos_token_ids):
-            if seed is not None and seed >= 0:
-                mx.random.seed(seed)
-            sampler = make_sampler(temp=temperature, top_p=top_p, min_p=min_p,
-                                   top_k=top_k if top_k < self.model.args.vocab_size else 0)
+        def generate(self, ids, **kwargs):
+            # One Metal execution thread owns the model. A request submits one
+            # step at a time, so a slow client never holds the compute thread.
+            steps = self._steps(ids, **kwargs)
+            try:
+                while (token := compute.submit(next, steps, None).result()) is not None:
+                    yield token
+            finally:
+                compute.submit(steps.close).result()
+
+        def _steps(self, ids, *, max_tokens, temperature, top_p, top_k, min_p,
+                   repeat_penalty, repeat_last_n, presence_penalty, frequency_penalty,
+                   seed, eos_token_ids):
+            key = mx.random.key(seed if seed is not None and seed >= 0 else secrets.randbits(32))
             window = self.ctx if repeat_last_n == -1 else repeat_last_n
             processors = make_logits_processors(
                 repetition_penalty=repeat_penalty if repeat_penalty not in (0, 1) else None,
@@ -141,7 +151,18 @@ def serve_modes(args, plan):
                     raise ValueError("Model returned invalid token scores")
                 for processor in processors:
                     logits = processor(mx.array(history[-window:]), logits)
-                token = sampler(logits - mx.logsumexp(logits, axis=-1, keepdims=True))
+                if temperature == 0:
+                    token = mx.argmax(logits, axis=-1)
+                else:
+                    probs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                    if 0 < top_p < 1:
+                        probs = apply_top_p(probs, top_p)
+                    if min_p > 0:
+                        probs = apply_min_p(probs, min_p)
+                    if 0 < top_k < self.model.args.vocab_size:
+                        probs = apply_top_k(probs, top_k)
+                    key, sample_key = mx.random.split(key)
+                    token = mx.random.categorical(probs * (1.0 / temperature), key=sample_key)
                 ident = int(token.item())
                 yield ident
                 if ident in eos_token_ids:
@@ -153,7 +174,9 @@ def serve_modes(args, plan):
     native_ctx = config.get("max_position_embeddings") or config.get("n_positions") or args.ctx_size
     engine = MLXEngine(model, None, tokenizer, args.alias or args.model.name, min(args.ctx_size, native_ctx))
     engine.plan = plan
-    serve_engine(engine, args)
+    engine.lock = threading.BoundedSemaphore(2)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-decode") as compute:
+        serve_engine(engine, args)
 
 
 def latent_forward(model, input_ids, steps, start_id=None, end_id=None):

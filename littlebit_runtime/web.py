@@ -24,9 +24,11 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from . import betelgeuse, chat_format, modes, runtime_core, packing, variants
+from . import betelgeuse, chat_format, modes, runtime_core, packing, tool_calls, variants
 from .folders import ModelFolders
 from .scheduler import Scheduler, SchedulingError
+from .residency import LoadConflict, WorkerPool
+from .request_log import RequestLog
 from .parameters import (
     compact_params,
     editor_params,
@@ -34,7 +36,6 @@ from .parameters import (
     SettingsStore,
     merge_chat_and_request,
     native_context_length,
-    split_load_options,
     translate_generation_payload,
     truncate_messages,
 )
@@ -266,7 +267,8 @@ class Worker:
         if self.profile != "off" and "ubatch_size" in self.effective and "ubatch_size" not in self.load_options:
             self.effective["ubatch_size"] = min(self.effective["ubatch_size"], self.effective.get("batch_size", ctx))
         self.use_ssd, self.ram_budget_gb = use_ssd, ram_budget_gb
-        self.parallel = 1
+        self.independent_contexts = model.backend == "mlx"
+        self.parallel = 2 if self.independent_contexts else 1
         self.model_bytes = None
         self.context_bytes = self.compute_bytes = None
         self.state = "loading"
@@ -287,7 +289,7 @@ class Worker:
                        "--prefill-step-size", str(self.effective.get("ubatch_size") or self.effective.get("batch_size") or 256)]
         elif model.backend == "mlx":
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "mlx-server",
-                       "--model", str(model.path), "--ctx-size", str(ctx)]
+                       "--model", str(model.path), "--ctx-size", str(ctx), "--prompt-cache-size", "0"]
             step = self.load_options.get("ubatch_size") or self.load_options.get("batch_size")
             if step is not None:
                 command += ["--prefill-step-size", str(step)]
@@ -401,11 +403,12 @@ class Worker:
 class WorkerSlot:
     """One independently loadable worker and its lifecycle lock."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, pool=None):
+        self.pool = pool or WorkerPool()
+        self.resident = self.session_ctx = None
         self.ctx = ctx
         self.worker = None
         self.lock = threading.Lock()
-        self._stop_lock = threading.Lock()
         self.closing = threading.Event()
 
     def select(self, model, use_ssd=False, ram_budget_gb=None, cancelled=None, load_options=None):
@@ -415,43 +418,10 @@ class WorkerSlot:
             raise ValueError("The local chat server is stopping")
         if cancelled is not None and cancelled():
             raise ValueError("Request cancelled while loading the model")
-        effective_ctx, _, _, extra_load = split_load_options(load_options, self.ctx)
-        existing = self.worker
-        if existing and existing.model == model and existing.process.poll() is None:
-            existing_ctx = existing.ctx if isinstance(getattr(existing, "ctx", None), int) else self.ctx
-            existing_load = existing.load_options if isinstance(getattr(existing, "load_options", None), dict) else {}
-            if (existing.use_ssd == use_ssd and existing.ram_budget_gb == ram_budget_gb and
-                    existing_ctx == effective_ctx and existing_load == extra_load):
-                return existing
-        if extra_load:
-            modes.validate_load(model, {**extra_load, "context_length": effective_ctx}, use_ssd)
-        self.stop()
-        if extra_load:
-            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
-                                          ram_budget_gb=ram_budget_gb, load_options=extra_load)
-        else:
-            worker = self.worker = Worker(model, effective_ctx, use_ssd=use_ssd,
-                                          ram_budget_gb=ram_budget_gb)
-        try:
-            if self.closing.is_set():
-                raise ValueError("The local chat server is stopping")
-            worker.ready(cancelled=cancelled)
-        except Exception:
-            with self._stop_lock:
-                if self.worker is worker:
-                    worker.stop()
-                    if cancelled and cancelled():
-                        self.worker = None
-                    else:
-                        worker.state = "error"
-            raise
-        return worker
+        return self.pool.acquire(self, Worker, model, use_ssd, ram_budget_gb, load_options, cancelled)
 
     def stop(self):
-        with self._stop_lock:
-            if self.worker:
-                self.worker.stop()
-                self.worker = None
+        self.pool.release(self)
 
     def close(self):
         self.closing.set()
@@ -465,11 +435,14 @@ class WorkerSlot:
         state = worker.state if alive else ("error" if worker else "idle")
         if alive and worker.model.backend == "mlx" and worker.model_bytes is None:
             state = "loading"
-        active_ctx = worker.ctx if alive and isinstance(getattr(worker, "ctx", None), int) else (self.ctx if alive else None)
+        entry = self.resident
+        active_ctx = (self.session_ctx or self.ctx) if alive else None
         active_load = dict(worker.load_options) if alive and isinstance(getattr(worker, "load_options", None), dict) else {}
         progress = getattr(worker, "load_progress", None) if state == "loading" else None
         return {"active": worker.model.id if worker else None,
                 "status": state,
+                "shared": bool(entry and len(entry.owners) > 1),
+                "worker_pid": worker.process.pid if alive and type(worker.process.pid) is int else None,
                 "load_progress": progress if isinstance(progress, dict) else None,
                 "default_ctx": self.ctx,
                 "active_ctx": active_ctx,
@@ -491,10 +464,12 @@ class Engine(WorkerSlot):
         if ctx is None:
             ctx = 4096
         self.directory, self.native_backend = Path(directory).resolve(), backend
+        log_dir = ROOT if self.directory == ROOT / "models" else self.directory
+        self.request_log = RequestLog(log_dir / "log.txt")
         self.folders = ModelFolders(self.directory)
         self.library = variants.restore(self.directory, self.folders.scan(discover, backend))
         super().__init__(ctx)
-        self.scheduler = Scheduler(self, WorkerSlot(ctx))
+        self.scheduler = Scheduler(self, WorkerSlot(ctx, self.pool))
         self.packing = packing.PackingJobs(self)
         self.settings = SettingsStore(self.directory)
         self.hub = None
@@ -577,8 +552,7 @@ class Engine(WorkerSlot):
             return False
 
     def eject_chat(self, model_id):
-        # Only the primary chat slot stays warm. The secondary is released by
-        # the scheduler, and explicitly loaded API models have their own slots.
+        # Releasing the primary lease leaves any API lease intact.
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("Choose the loaded chat model to eject.")
         if not self.lock.acquire(blocking=False):
@@ -592,7 +566,11 @@ class Engine(WorkerSlot):
 
     def chat_status(self):
         stats = [slot.worker_status() for slot in self.scheduler.chat]
+        with self.scheduler.changed:
+            pinned = tuple(self.scheduler.pinned)
+        api = [slot.worker_status() for slot in pinned if slot.model.id not in {row["active"] for row in stats}]
         return {**stats[0], "workers": [row for row in stats if row["active"]],
+                "server_workers": [row for row in api if row["status"] == "ready"],
                 "scheduler": self.scheduler.status(), "can_eject": True}
 
     def status(self):
@@ -606,12 +584,15 @@ class Engine(WorkerSlot):
 
 
 class Handler(BaseHTTPRequestHandler):
+    trace = None
+    response_status = None
+
     def server_request(self, action=None, body=None):
         from .local_server import ServerError
         try:
             service = self.server.engine.get_local_api()
             if action is None:
-                return self.reply(200, service.status())
+                return self.reply(200, {**service.status(), "log": self.server.engine.request_log.snapshot()})
             if not isinstance(body, dict):
                 raise ValueError("Expected a server control request")
             if action == "start":
@@ -690,16 +671,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream_error(self, message):
         try:
-            self.wfile.write(b"data: " + json.dumps({"error": {"message": message}}).encode() + b"\n\n")
+            line = b"data: " + json.dumps({"error": {"message": message}}).encode() + b"\n\n"
+            if self.trace:
+                self.trace.output(line, streamed=True, status=502)
+            self.wfile.write(line)
             self.wfile.flush()
         except OSError:
             pass
 
-    def watch_disconnect(self, upstream, done):
+    def watch_disconnect(self, upstream, done, closing):
         while not done.is_set():
             try:
                 readable, _, _ = select.select([self.connection], [], [], 0.2)
-                if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                if closing.is_set() or (readable and not self.connection.recv(1, socket.MSG_PEEK)):
                     upstream.shutdown(socket.SHUT_RDWR)
                     return
                 if readable:
@@ -710,6 +694,8 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, status, data, mime="application/json"):
         if not isinstance(data, bytes):
             data = json.dumps(data).encode("utf-8")
+        if self.trace:
+            self.trace.output(data, status=status)
         self.send_response(status)
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -717,6 +703,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
+        self.response_status = status
 
     def loopback(self):
         host = self.headers.get("Host", "")
@@ -851,6 +838,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.engine.settings.snapshot())
         elif path == "/api/server":
             self.server_request()
+        elif path == "/api/server/log":
+            ident = parse_qs(route.query).get("request", [""])[0]
+            detail = self.server.engine.request_log.detail(ident)
+            if detail is None:
+                return self.reply(404, {"error": {"message": "Raw data expired."}})
+            self.reply(200, detail)
         elif path.startswith("/api/hub/"):
             self.hub_request(path, query=route.query)
         elif path in ASSETS:
@@ -864,6 +857,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.loopback():
             return
+        if self.path != "/v1/chat/completions":
+            return self.handle_post()
+        self.trace = self.server.engine.request_log.start(getattr(self, "_settings_scope", "chat"))
+        self.response_status = None
+        try:
+            self.handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            self.trace.finish(self.response_status)
+            self.trace = None
+
+    def handle_post(self):
         if self.path in ("/api/chat/eject", "/api/littlebit", "/api/variants", "/api/folders", "/api/hub/download", "/api/hub/cancel", "/api/settings",
                          "/api/presets", "/api/presets/apply", "/api/presets/delete") or self.path.startswith("/api/server/"):
             try:
@@ -925,6 +931,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(413, {"error": {"message": str(error)}})
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
+        self.trace.received(body)
         return self.chat_request(body)
 
     def native_trace(self, worker, event, *, streamed=False):
@@ -968,8 +975,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         return event
 
-    def _gguf_count_tokens(self, worker, candidate_messages, chat_template_kwargs=None):
-        tpl_body = {"messages": candidate_messages}
+    def _gguf_count_tokens(self, worker, candidate_messages, chat_template_kwargs=None, tool_options=None):
+        tpl_body = {"messages": candidate_messages, **(tool_options or {})}
         if chat_template_kwargs:
             tpl_body["chat_template_kwargs"] = chat_template_kwargs
         conn = HTTPConnection("127.0.0.1", worker.port, timeout=30)
@@ -1020,10 +1027,12 @@ class Handler(BaseHTTPRequestHandler):
             if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
                     not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
                 raise ValueError("ram_budget_gb must be between 2 and 1024 GiB")
-            messages = body.get("messages")
-            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) and
-                    m.get("role") in ("user", "assistant", "system") and isinstance(m.get("content"), str) for m in messages):
-                raise ValueError("Expected text chat messages")
+            messages = chat_format.template_messages(model, body.get("messages"))
+            tool_options = tool_calls.tool_options(body)
+            if body.get("max_completion_tokens") is not None:
+                if body.get("max_tokens") is not None and body["max_tokens"] != body["max_completion_tokens"]:
+                    raise ValueError("Specify either max_tokens or max_completion_tokens")
+                body = {**body, "max_tokens": body["max_completion_tokens"]}
             if "include_raw" in body and type(body["include_raw"]) is not bool:
                 raise ValueError("include_raw must be a boolean")
             if "stream" in body and not isinstance(body["stream"], bool):
@@ -1035,31 +1044,31 @@ class Handler(BaseHTTPRequestHandler):
             merged_params = merge_chat_and_request(saved, body)
             if scope == "chat":
                 merged_params.setdefault("max_tokens", 512)
-            messages = chat_format.template_messages(model, messages)
             if loaded_worker is None:
                 modes.validate_load(model, merged_params, use_ssd)
         except (ValueError, TypeError) as error:
             return self.reply(400, {"error": {"message": str(error)}})
         try:
             tokens = None
-            if target is not None and getattr(loaded_worker, "parallel", 1) > 1:
+            if model.id.startswith("gguf/"):
                 # Both bounds are enforced below. Without either bound the
                 # request runs alone, including unlimited generations.
                 max_input = merged_params.get("max_input_tokens")
                 max_output = merged_params.get("max_tokens", -1)
                 if max_input and max_output > 0:
-                    tokens = min(loaded_worker.ctx, max_input + max_output)
+                    tokens = max_input + max_output
             with engine.scheduler.schedule(model.id, self.disconnected, target=target, tokens=tokens) as slot:
                 if target is not None and (target.worker is not loaded_worker or
                         target.closing.is_set() or loaded_worker.process.poll() is not None):
                     raise SchedulingError("This model is no longer loaded.")
-                result = self._forward_chat(body, model, messages, merged_params, slot, loaded_worker,
+                result = self._forward_chat(body, model, messages, tool_options, merged_params, slot, loaded_worker,
                                             use_ssd, ram_budget_gb)
             # A client may reload or unload immediately after the response.
             # Publish completion only after the scheduler releases the slot.
             if result is True:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
+                self.response_status = 200
             elif result is not None:
                 self.reply(*result)
         except (BrokenPipeError, ConnectionResetError):
@@ -1068,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.disconnected():
                 self.reply(error.status, {"error": {"message": str(error)}})
 
-    def _forward_chat(self, body, model, messages, merged_params, slot, worker, use_ssd, ram_budget_gb):
+    def _forward_chat(self, body, model, messages, tool_options, merged_params, slot, worker, use_ssd, ram_budget_gb):
         conn = None
         response = None
         started = False
@@ -1078,9 +1087,7 @@ class Handler(BaseHTTPRequestHandler):
                 load = self.server.engine.load_options(model, merged_params)
                 worker = slot.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
                                      cancelled=self.disconnected, load_options=load)
-            effective_ctx = merged_params.get("context_length") or (
-                worker.ctx if isinstance(getattr(worker, "ctx", None), int) else slot.ctx
-            )
+            effective_ctx = slot.session_ctx or slot.ctx
             context_window = effective_ctx
             if isinstance(getattr(worker, "plan", None), modes.InferencePlan):
                 effective_ctx -= worker.plan.latent_steps
@@ -1094,10 +1101,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as error:
                 raise ClientInputError(str(error)) from error
+            if model.architecture in modes.QWEN4:
+                # Qwen's published text decoding settings. Keep saved and client overrides.
+                thinking = chat_kwargs["enable_thinking"]
+                merged_params.setdefault("temperature", 1.0 if thinking else 0.7)
+                merged_params.setdefault("top_p", 0.95 if thinking else 0.8)
+                merged_params.setdefault("top_k", 20)
+                if not thinking:
+                    merged_params.setdefault("presence_penalty", 1.5)
+            if tool_options or any(m.get("tool_calls") or m["role"] == "tool" for m in messages):
+                if model.backend.startswith("coconut-") or (
+                    model.id.startswith("gguf/") and isinstance(plan, modes.InferencePlan) and plan.mode != "off"
+                ):
+                    raise ClientInputError("This worker does not support function tools")
             max_input = merged_params.get("max_input_tokens")
             overflow = merged_params.get("overflow_policy", "error")
             prompt_tokens = None
-            if model.id.startswith("gguf/") and (max_input is not None or overflow == "truncate"):
+            smaller = slot.resident is not None and context_window < slot.resident.capacity
+            if model.id.startswith("gguf/") and (max_input is not None or overflow == "truncate" or smaller):
                 if overflow == "truncate":
                     if max_input is not None:
                         limit = min(max_input, max(1, effective_ctx - 1))
@@ -1109,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         messages, _, prompt_tokens = truncate_messages(
                             messages,
-                            lambda msgs: self._gguf_count_tokens(worker, msgs, chat_kwargs),
+                            lambda msgs: self._gguf_count_tokens(worker, msgs, chat_kwargs, tool_options),
                             limit,
                         )
                     except ClientInputError:
@@ -1117,13 +1138,19 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as err:
                         raise ClientInputError(str(err)) from err
                 else:
-                    prompt_tokens = self._gguf_count_tokens(worker, messages, chat_kwargs)
-                    if prompt_tokens > max_input:
+                    prompt_tokens = self._gguf_count_tokens(worker, messages, chat_kwargs, tool_options)
+                    if max_input is not None and prompt_tokens > max_input:
                         raise ClientInputError(
                             f"Prompt uses {prompt_tokens} tokens, exceeding max_input_tokens ({max_input}). "
                             f"Shorten the prompt or switch overflow_policy to 'truncate'."
                         )
 
+            if smaller and model.id.startswith("gguf/"):
+                remaining = effective_ctx - prompt_tokens
+                if remaining < 1:
+                    raise ClientInputError("Prompt exceeds the selected context window")
+                cap = merged_params.get("max_tokens", -1)
+                merged_params["max_tokens"] = remaining if cap < 0 else min(cap, remaining)
             mlx_experimental = model.backend == "mlx" and (model.overlay or model.architecture in modes.QWEN4 or
                                  isinstance(plan, modes.InferencePlan) and plan.mode != "off")
             backend_kind = ("hf" if mlx_experimental else "mlx" if model.backend == "mlx"
@@ -1132,6 +1159,9 @@ class Handler(BaseHTTPRequestHandler):
                             else "coconut" if model.backend.startswith("coconut-")
                             else "gguf")
             payload = {k: body[k] for k in ("stream", "stream_options", "include_raw") if k in body}
+            payload.update(tool_options)
+            if smaller and backend_kind != "gguf":
+                payload["session_ctx"] = context_window
             payload.update(translate_generation_payload(
                 merged_params, backend=backend_kind, context_length=effective_ctx, prompt_tokens=prompt_tokens,
             ))
@@ -1144,6 +1174,8 @@ class Handler(BaseHTTPRequestHandler):
                     payload["overflow_policy"] = overflow
             payload.update(model=str(model.path) if backend_kind == "mlx" else model.path.name if use_ssd else model.id,
                            messages=messages)
+            if backend_kind == "gguf":
+                payload["cache_prompt"] = False
             if model.backend != "mlx":
                 payload["timings_per_token"] = True
             native_trace = body.get("include_raw") and model.id.startswith("gguf/")
@@ -1151,9 +1183,10 @@ class Handler(BaseHTTPRequestHandler):
             if native_trace:
                 payload.update(verbose=True, return_tokens=True)
             conn = HTTPConnection("127.0.0.1", worker.port, timeout=300)
+            self.trace.dispatch(worker.model.id)
             conn.request("POST", self.path, json.dumps(payload), {"Content-Type": "application/json"})
             if conn.sock is not None:
-                threading.Thread(target=self.watch_disconnect, args=(conn.sock, done), daemon=True).start()
+                threading.Thread(target=self.watch_disconnect, args=(conn.sock, done, slot.closing), daemon=True).start()
             response = conn.getresponse()
             if response.status != HTTPStatus.OK or not payload.get("stream"):
                 data = response.read()
@@ -1170,15 +1203,20 @@ class Handler(BaseHTTPRequestHandler):
             started = True
             for line in response:
                 if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
+                    self.trace.output(b"data: [DONE]\n\n", streamed=True)
                     return True
                 if report and line.startswith(b"data:"):
                     event = self.native_trace(worker, json.loads(line[5:]), streamed=True)
                     line = b"data: " + json.dumps(event).encode() + b"\n"
+                if line.startswith(b"data:"):
+                    self.trace.output(line + b"\n", streamed=True)
                 self.wfile.write(line)
                 self.wfile.flush()
             self.stream_error("The model stream ended before completion")
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except LoadConflict as error:
+            return 409, {"error": {"message": str(error)}}
         except ClientInputError as error:
             if not started:
                 self.reply(400, {"error": {"message": str(error)}})

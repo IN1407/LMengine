@@ -5,6 +5,8 @@ import re
 import struct
 from functools import lru_cache
 
+from .modes import QWEN4
+
 
 def raw_trace(tokenizer, prompt_ids, response_ids, *, protocol=None):
     options = dict(skip_special_tokens=False, clean_up_tokenization_spaces=False)
@@ -129,6 +131,7 @@ def display_profile(model):
         "protocols": [key for key, marker in PROTOCOLS.items() if marker in template],
         "thinking": [list(pair) for pair in THINK_PAIRS if any(tag in template for tag in pair)],
         "can_toggle_thinking": bool(thinking_argument(template)),
+        **({"reasoning_efforts": ["off", "low", "high", "xhigh"]} if model.architecture in QWEN4 else {}),
     }
 
 
@@ -153,8 +156,22 @@ def template_options(model, plan, params, supplied=None):
         else:
             continue  # The active worker owns these values.
         options[key] = value
-    if "enable_thinking" in params:
-        options.setdefault("enable_thinking", params["enable_thinking"])
+    for key in ("enable_thinking", "reasoning_effort"):
+        if key in params:
+            options.setdefault(key, params[key])
+    if model.architecture in QWEN4:
+        enabled = options.get("enable_thinking")
+        effort = options.get("reasoning_effort", {None: "low", True: "high", False: "off"}[enabled])
+        effort = {"none": "off", "minimal": "low", "medium": "low", "max": "xhigh"}.get(effort, effort)
+        if effort not in ("off", "low", "high", "xhigh"):
+            raise ValueError("Qwen4 reasoning_effort must be off, low, high or xhigh")
+        if enabled is not None and enabled != (effort != "off"):
+            raise ValueError("Conflicting enable_thinking and reasoning_effort settings")
+        # MLX supplies enable_thinking=True when omitted, even with effort off.
+        options.update(reasoning_effort=effort, enable_thinking=effort != "off")
+    elif ("reasoning_effort" in options and thinking_argument(template)
+          and "reasoning_effort" not in template_names(template)):
+        options.setdefault("enable_thinking", options.pop("reasoning_effort") not in ("none", "off"))
     if "enable_thinking" in options and thinking_argument(template) == "thinking":
         options["thinking"] = options.pop("enable_thinking")
     switches = {}
@@ -171,6 +188,8 @@ def template_options(model, plan, params, supplied=None):
 
 
 def template_messages(model, messages):
+    from .tool_calls import messages_for_chat
+
     template = model_template(model)
     key = (
         "reasoning"
@@ -182,12 +201,9 @@ def template_messages(model, messages):
         else "reasoning_content"
     )
     result = []
-    for message in messages:
-        turn = {"role": message["role"], "content": message["content"]}
-        if message["role"] == "assistant":
-            thought = message.get("reasoning_content", message.get("reasoning"))
-            if thought is not None and not isinstance(thought, str):
-                raise ValueError("Assistant reasoning must be text")
+    for turn in messages_for_chat(messages):
+        if turn["role"] == "assistant":
+            thought = turn.pop("reasoning_content", turn.pop("reasoning", None))
             if thought:
                 turn[key] = thought
         result.append(turn)
@@ -216,7 +232,7 @@ def _in_code(text):
 class ReplyDecoder:
     """Keep special thinking boundaries that skip_special_tokens would erase."""
 
-    def __init__(self, tokenizer, prompt):
+    def __init__(self, tokenizer, prompt, *, tools=False):
         self.tokenizer = tokenizer
         self.ids = []
         self.prefix = ""
@@ -228,6 +244,10 @@ class ReplyDecoder:
         if not template:
             return
         vocab = getattr(tokenizer, "get_added_vocab", lambda: {})()
+        if tools:
+            for marker in ("<tool_call>", "</tool_call>"):
+                if marker in vocab:
+                    self.channels[vocab[marker]] = marker
         tail = tokenizer.decode(
             prompt[-64:], skip_special_tokens=False, clean_up_tokenization_spaces=False
         ).rstrip()

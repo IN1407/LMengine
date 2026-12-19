@@ -152,7 +152,7 @@
           <div><span class="server-kicker">INFERENCE</span><h3>Server models</h3></div>
           <span id="server-scheduler" class="server-state">Single model</span>
         </div>
-        <p id="server-capacity">Load up to two models. Each uses additional memory, separate from chat.</p>
+        <p id="server-capacity">Chat and API sessions share loaded weights and keep separate conversations.</p>
         <div id="server-workers" aria-label="Server workers"></div>
         <div class="server-heading">
           <label class="server-label" for="server-model">Installed model</label>
@@ -175,6 +175,19 @@
         </div>
       </section>
       <section class="server-card"><span class="server-kicker">QUICK START</span><h3>Make a request</h3><p>OpenAI-compatible endpoints include <code>/v1/models</code> and <code>/v1/chat/completions</code>, including streaming.</p><pre><code id="server-example"></code></pre><button id="server-copy-example" class="server-secondary" type="button">Copy example</button></section>
+      <section class="server-card server-log" aria-labelledby="server-log-title">
+        <div class="server-heading">
+          <div><span class="server-kicker">CHAT &amp; API · LOCAL TIME</span><h3 id="server-log-title">Request log</h3></div>
+          <button type="button" class="server-secondary" id="server-raw" aria-pressed="false" aria-controls="server-raw-panel">Raw</button>
+        </div>
+        <div id="server-log" role="log" aria-label="Recent model requests" tabindex="0"></div>
+        <div id="server-raw-panel" hidden>
+          <label for="server-raw-request" class="server-label">Request and response</label>
+          <select id="server-raw-request"></select>
+          <pre id="server-raw-output" tabindex="0"></pre>
+        </div>
+        <p id="server-log-note"></p>
+      </section>
     </div>
   </dialog>
 </body>
