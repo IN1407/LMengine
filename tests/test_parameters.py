@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from littlebit_runtime import coconut_server, local_server, reference, web
+from littlebit_runtime import coconut_server, reference, web
 from littlebit_runtime.parameters import (
     SettingsStore,
     native_context_length,
@@ -314,7 +314,7 @@ class GatewayAndServerParamsTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         gguf_path = self.root / "demo.gguf"
         _write_minimal_gguf(gguf_path, context_length=8192)
-        self.engine = web.Engine(self.root, "cpu", 4096)
+        self.engine = web.Engine(self.root, "cpu")
         self.model = self.engine.library["gguf/demo.gguf"]
         self.upstream_requests = []
         parent = self
@@ -399,6 +399,69 @@ class GatewayAndServerParamsTests(unittest.TestCase):
             return res.status, raw
         finally:
             conn.close()
+
+    def test_unlimited_mlx_uses_native_window_unless_explicitly_configured(self):
+        mlx = web.Model("mlx/test", "test", "mlx", self.root, native_context=32768, architecture="qwen4_moe")
+        self.engine.library[mlx.id] = mlx
+        params = {"max_tokens": -1, "overflow_policy": "truncate"}
+        self.assertEqual(self.engine.load_options(self.model, params), {})  # GGUF reserves its cache at load.
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit = web.Engine(Path(tmp), "cpu", 4096)
+            self.assertEqual(explicit.load_options(mlx, params), {})
+            explicit.shutdown()
+        status, _ = self._call("POST", "/api/settings", {
+            "scope": "chat", "model": mlx.id, "params": params, "apply": True,
+        })
+        self.assertEqual(status, 200)
+        loaded = self.engine.worker
+        self.assertEqual(loaded.ctx, 32768)
+        request = {"model": mlx.id, "messages": [{"role": "user", "content": "hello"}]}
+        for overrides, window, cap in (({}, 32768, -1), ({"context_length": 2048}, 2048, -1),
+                                       ({"max_tokens": 11}, 4096, 11)):
+            status, result = self._call("POST", "/v1/chat/completions", dict(request, **overrides))
+            self.assertEqual(status, 200, result)
+            self.assertEqual(self.engine.worker.ctx, window)
+            self.assertEqual(self.upstream_requests[-1][1]["max_tokens"], cap)
+            if not overrides:
+                self.assertIs(self.engine.worker, loaded)
+        self.assertEqual(self.engine.settings.get_model_params("chat", mlx.id), params)
+
+    def test_eject_only_idle_chat_worker_and_reload_on_next_request(self):
+        model = {"model": self.model.id}
+        body = dict(model, messages=[{"role": "user", "content": "hello"}])
+        self.assertEqual(self._call("POST", "/v1/chat/completions", body)[0], 200)
+        worker = self.engine.worker
+        self.assertEqual(self._call("GET", "/api/chat/runtime")[1]["active"], self.model.id)
+        self.assertEqual(self._call("POST", "/api/chat/eject", {})[0], 400)
+        self.assertEqual(self._call("POST", "/api/chat/eject", {"model": "other"})[0], 409)
+        with self.engine.scheduler.schedule(self.model.id, lambda: False):
+            self.assertEqual(self._call("POST", "/api/chat/eject", model)[0], 409)
+        self.assertFalse(worker.stopped)
+        status, result = self._call("POST", "/api/chat/eject", model)
+        self.assertEqual(status, 200)
+        self.assertTrue(worker.stopped)
+        self.assertIsNone(result["active"])
+        self.assertEqual(result["workers"], [])
+        self.assertEqual(self._call("POST", "/v1/chat/completions", body)[0], 200)
+        self.assertIsNot(self.engine.worker, worker)
+
+    def test_count_and_generate_use_same_template_settings_and_history(self):
+        messages = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "answer", "reasoning_content": "previous"},
+            {"role": "user", "content": "next"},
+        ]
+        options = {"enable_thinking": False, "preserve_thinking": True, "reasoning_effort": "high"}
+        request = {"model": self.model.id, "messages": messages, "max_input_tokens": 200,
+                   "chat_template_kwargs": options}
+        status, response = self._call("POST", "/v1/chat/completions", request)
+        self.assertEqual(status, 200, response)
+        requests = dict(self.upstream_requests)
+        for path in ("/apply-template", "/v1/chat/completions"):
+            self.assertEqual(requests[path]["messages"], messages)
+            self.assertEqual(requests[path]["chat_template_kwargs"], options)
+        request["chat_template_kwargs"] = {"messages": []}
+        self.assertEqual(self._call("POST", "/v1/chat/completions", request)[0], 400)
 
     def test_settings_presets_max_input_tokens_and_server_defaults(self):
         # 1. Settings & Presets endpoints
@@ -651,9 +714,10 @@ function makeEl(tag = 'div', id = '') {
       if (this.options.length === 1 && !this.value) this.value = opt.value;
     },
     setAttribute(k, v) { this.attrs ||= {}; this.attrs[k] = String(v); },
+    removeAttribute(k) { if (this.attrs) delete this.attrs[k]; },
     querySelectorAll() { return []; },
     querySelector(sel) {
-      if (sel === 'button') return this.children.find(c => c.tagName === 'BUTTON') || null;
+      if (['button', 'progress'].includes(sel)) return this.children.find(c => c.tagName === sel.toUpperCase()) || null;
       return null;
     },
     closest() { return null; },
@@ -823,6 +887,7 @@ const context = {
 context.window.LMengineParams = undefined;
 vm.createContext(context);
 vm.runInContext(fs.readFileSync('web/params.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('web/markdown.js', 'utf8'), context);
 context.LMengineParams = context.window.LMengineParams;
 vm.runInContext(fs.readFileSync('web/app.js', 'utf8').replace('renderAll(); poll(); setInterval(poll, 2000);', 'renderAll();'), context);
 vm.runInContext(fs.readFileSync('web/server.js', 'utf8'), context);
@@ -876,6 +941,7 @@ function findButton(root, text) {
   findControl(chatMount, 'system_prompt').value = 'Model default instructions';
   findControl(chatMount, 'context_length').value = '2048';
   findControl(chatMount, 'max_input_tokens').value = '1024';
+  findControl(chatMount, 'max_tokens').value = '-1';
   findControl(chatMount, 'overflow_policy').value = 'truncate';
   findControl(chatMount, 'temperature').value = '0.25';
   await findButton(chatMount, 'Save parameters').dispatch('click');
@@ -894,6 +960,10 @@ function findButton(root, text) {
   assert.strictEqual(sent1.messages[0].content, 'Model default instructions');
   assert.strictEqual(sent1.context_length, 2048);
   assert.strictEqual(sent1.max_input_tokens, 1024);
+  assert.strictEqual(sent1.max_tokens, -1);
+  assert.match(vm.runInContext('lengthNotice({outputCap:-1,contextWindow:2048,usage:{prompt_tokens:400,completion_tokens:1648}})', context), /Context window full/);
+  assert.match(vm.runInContext('lengthNotice({outputCap:10,contextWindow:2048,usage:{completion_tokens:10}})', context), /Output cap reached/);
+  assert.match(vm.runInContext('lengthNotice({outputCap:20,contextWindow:100,usage:{total_tokens:99,completion_tokens:5},inference:{latent_steps:1}})', context), /Context window full/);
   assert.strictEqual(sent1.overflow_policy, 'truncate');
   assert.strictEqual(sent1.temperature, 0.25);
   assert.strictEqual(sent1.include_raw, true);

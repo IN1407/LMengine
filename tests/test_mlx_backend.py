@@ -129,5 +129,63 @@ class MLXPackedTests(unittest.TestCase):
                 )
 
 
+@unittest.skipUnless(mx is not None and mx.metal.is_available(), "requires Apple GPU and mlx-lm")
+class MLXOverlayTests(unittest.TestCase):
+    def test_gpt2_packed_fused_attention(self):
+        from mlx_lm.models import gpt2
+        from littlebit_runtime import overlays
+        from littlebit_runtime.modes import InferencePlan
+        from littlebit_runtime.mlx_backend import PackedLinear
+        from littlebit_runtime.mlx_latent import recurrent_forward
+
+        config = dict(model_type="gpt2", n_ctx=64, n_positions=64, n_embd=32,
+                      n_layer=1, n_head=4, layer_norm_epsilon=1e-5, vocab_size=32)
+        model = gpt2.Model(gpt2.ModelArgs.from_dict(config))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve()
+            (path / "config.json").write_text(json.dumps(config))
+            save_file({k: np.array(v) for k, v in tree_flatten(model.parameters())},
+                      path / "model.safetensors")
+            out = path / "stamp.safetensors"
+            overlays.convert(path, out, lambda *_: None)
+            overlays.install(model, out)
+        self.assertIsInstance(model.layers[0].attn.c_attn, PackedLinear)
+        logits, cache = recurrent_forward(model, mx.array([[1, 2, 3]]), InferencePlan("both", 2, 1))
+        self.assertTrue(mx.isfinite(logits).all().item())
+        self.assertEqual([c[0].offset for c in cache], [4, 4])
+
+    def test_sharded_affine_factors_and_combined_inference(self):
+        import mlx.nn as nn
+        from littlebit_runtime import overlays
+        from littlebit_runtime.modes import InferencePlan
+        from littlebit_runtime.mlx_backend import PackedLinear
+        from littlebit_runtime.mlx_latent import recurrent_forward
+
+        config = dict(model_type="llama", hidden_size=32, num_hidden_layers=1,
+                      intermediate_size=64, num_attention_heads=4, num_key_value_heads=2,
+                      rms_norm_eps=1e-5, vocab_size=32, max_position_embeddings=64,
+                      quantization={"bits": 4, "group_size": 32})
+        model = llama.Model(llama.ModelArgs.from_dict(config))
+        nn.quantize(model, bits=4, group_size=32)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve()
+            source = path / "model"
+            source.mkdir()
+            (source / "config.json").write_text(json.dumps(config))
+            weights = list(tree_flatten(model.parameters()))
+            for i in (0, 1):
+                save_file({key: np.array(value) for key, value in weights[i::2]},
+                          source / f"model-{i+1:05d}-of-00002.safetensors")
+            out = path / "stamp.safetensors"
+            self.assertGreater(overlays.estimate(source)[0], 0)
+            overlays.convert(source, out, lambda *_: None)
+            self.assertEqual(len(overlays.validate(out, "stamp")), 7)
+            overlays.install(model, out)
+        self.assertIsInstance(model.layers[0].self_attn.q_proj, PackedLinear)
+        logits, cache = recurrent_forward(model, mx.array([[1, 2, 3]]), InferencePlan("both", 2, 1))
+        self.assertTrue(mx.isfinite(logits).all().item())
+        self.assertEqual([c[0].offset for c in cache], [4, 4])
+
+
 if __name__ == "__main__":
     unittest.main()

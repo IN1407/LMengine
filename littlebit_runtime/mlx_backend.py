@@ -16,6 +16,27 @@ from mlx.utils import tree_flatten, tree_unflatten
 from mlx_lm import utils as lm_utils
 
 
+def materialize_weights(model):
+    """Report completed parameter bytes, independent of process RSS on Metal."""
+    if os.environ.get("LITTLEBIT_REPORT_MEMORY") != "1":
+        mx.eval(model.parameters())
+        return
+    arrays = {id(a): a for _, a in tree_flatten(model.parameters())}
+    total = sum(a.nbytes for a in arrays.values())
+    done = pending = 0
+    batch = []
+    print(f"littlebit_loading=0/{total}", file=sys.stderr, flush=True)
+    for array in arrays.values():
+        batch.append(array)
+        pending += array.nbytes
+        if pending >= max(128 << 20, total // 64) or done + pending == total:
+            mx.eval(batch)
+            done += pending
+            print(f"littlebit_loading={done}/{total}", file=sys.stderr, flush=True)
+            batch, pending = [], 0
+    print(f"littlebit_model_bytes={total}", file=sys.stderr, flush=True)
+
+
 @lru_cache(maxsize=1)
 def _sign_kernel():
     return mx.fast.metal_kernel(
@@ -161,10 +182,7 @@ def load_model(path):
         weights = model.sanitize(weights)
     model.load_weights(list(weights.items()))
     model.eval()
-    mx.eval(model.parameters())
-    if os.environ.get("LITTLEBIT_REPORT_MEMORY") == "1":
-        arrays = {id(a): a for _, a in tree_flatten(model.parameters())}
-        print(f"littlebit_model_bytes={sum(a.nbytes for a in arrays.values())}", file=sys.stderr, flush=True)
+    materialize_weights(model)
     return model, config
 
 
@@ -178,14 +196,12 @@ def load(path, tokenizer_path=None, *, tokenizer_config=None, return_config=Fals
                            any(Path(path).glob("model-*.safetensors")))
         if not ordinary_shards and not str(error).startswith("No LittleBit factors in "):
             raise
-        model, tokenizer, config = lm_utils.load(path, tokenizer_config=tokenizer_config,
+        model, tokenizer, config = lm_utils.load(path, lazy=True, tokenizer_config=tokenizer_config,
                                                return_config=True, trust_remote_code=False)
         if tokenizer_path is not None:
             tokenizer = lm_utils.load_tokenizer(tokenizer_path, tokenizer_config,
                                                eos_token_ids=config.get("eos_token_id"))
-        if os.environ.get("LITTLEBIT_REPORT_MEMORY") == "1":
-            arrays = {id(a): a for _, a in tree_flatten(model.parameters())}
-            print(f"littlebit_model_bytes={sum(a.nbytes for a in arrays.values())}", file=sys.stderr, flush=True)
+        materialize_weights(model)
         return (model, tokenizer, config) if return_config else (model, tokenizer)
     tokenizer = lm_utils.load_tokenizer(
         tokenizer_path or path, tokenizer_config, eos_token_ids=config.get("eos_token_id")

@@ -59,11 +59,11 @@ class ModelFolderTests(unittest.TestCase):
         key = next(i for i, m in self.engine.library.items() if m.path.parent == self.other)
         self.assertTrue(key.startswith("gguf/"))
         self.assertNotIn(str(self.other), key)
-        self.engine.settings.set_model_params("chat", key, {"inference_mode": "loop"})
+        self.engine.settings.set_model_params("chat", key, {"temperature": 0.25})
         other = Engine(self.store, "cpu", 256)
         self.addCleanup(other.shutdown)
         self.assertIn(key, other.library)
-        self.assertEqual(other.settings.get_model_params("chat", key)["inference_mode"], "loop")
+        self.assertEqual(other.settings.get_model_params("chat", key)["temperature"], 0.25)
         (self.other / "new.gguf").touch()
         self.engine.refresh_library()
         self.assertEqual(len(self.engine.library), 3)
@@ -156,3 +156,28 @@ class ModelFolderTests(unittest.TestCase):
             self.assertEqual(self.call(payload, endpoint=endpoint)[0], 400, payload)
         self.assertEqual(self.call({"action": "cancel"}, endpoint=endpoint), (200, {"status": "idle"}))
         self.assertFalse((self.store / "LittleBit").exists())
+
+    def test_variant_endpoint_is_local_and_preview_is_read_only(self):
+        endpoint = "/api/variants"
+        checkpoint = self.other / "base"
+        checkpoint.mkdir()
+        (checkpoint / "model.safetensors").touch()
+        (checkpoint / "config.json").write_text('{"model_type":"llama"}')
+        self.call({"action": "add", "path": str(self.other)})
+        source = next(m for m in self.engine.library.values() if m.path == checkpoint)
+        payload = dict(model=source.id, features=["coconut", "loop"])
+        self.assertEqual(self.call(payload, "https://other.example", endpoint)[0], 403)
+        for bad in ([], None, ["bad"], "loop", [{}]):
+            self.assertEqual(self.call(dict(payload, features=bad), endpoint=endpoint)[0], 400)
+        self.assertEqual(self.call(dict(payload, model=str(checkpoint)), endpoint=endpoint)[0], 400)
+        code, preview = self.call(dict(payload, action="preview"), endpoint=endpoint)
+        self.assertEqual((code, preview["added"]), (200, ["loop", "coconut"]))
+        self.assertFalse((self.store / ".lmengine-variants").exists())
+        code, result = self.call(payload, endpoint=endpoint)
+        self.assertEqual((code, result["status"]), (200, "done"))
+        saved = self.engine.library[result["output"]]
+        self.assertEqual(saved.name, "base-loop-coconut")
+        self.assertEqual(self.call(dict(payload, model=saved.id), endpoint=endpoint)[1]["already"], ["loop","coconut"])
+        self.assertEqual(sorted(f.name for f in checkpoint.iterdir()), ["config.json", "model.safetensors"])
+        self.call({"action": "remove", "path": str(self.other)})
+        self.assertNotIn(saved.id, self.engine.library)

@@ -28,8 +28,7 @@ let popup = null;
 let saveTimer, drawFrame;
 let followScroll = true;
 const current = () => state.chats.find(c => c.id === state.active);
-function modelName(id) {
-  const model = inventory.models.find(m => m.id === id);
+function modelName(id, model = inventory.models.find(m => m.id === id)) {
   const name = model?.name || id || "Model";
   const backend = model?.backend || (id?.includes("/") ? id.split("/")[0] : "");
   return backend ? `${name} · ${backend.toUpperCase()}` : name;
@@ -65,11 +64,30 @@ function modelOptions() {
   const select = $("models");
   select.replaceChildren();
   if (!inventory.models.length) {
+    if (inventory.status !== "connecting" && !inventory.unreachable) {
+      let changed = false;
+      for (const chat of state.chats) {
+        if (chat.model && !running.has(chat.id)) {
+          chat.model = "";
+          changed = true;
+        }
+      }
+      if (changed) save();
+    }
     select.add(new Option(inventory.status === "connecting" ? "Loading models…" : "No models available", ""));
   } else {
+    const counts = new Map();
     for (const m of inventory.models) {
-      const option = new Option(modelName(m.id) + (m.available === false ? " · Unavailable" : ""), m.id);
-      option.title = m.reason || "";
+      const label = modelName(m.id, m);
+      counts.set(label, (counts.get(label) || 0) + 1);
+    }
+    for (const m of inventory.models) {
+      const label = modelName(m.id, m);
+      const option = new Option(label + (m.available === false ? " · Unavailable" : ""), m.id);
+      option.title = m.reason || m.id;
+      if (counts.get(label) > 1) {
+        option.text += " · " + (m.source_id || m.id).split("/").slice(1).join("/");
+      }
       select.add(option);
     }
     const chat = current();
@@ -90,7 +108,81 @@ function bytes(n) {
   return (n / 1024 ** 2).toFixed(1) + " MiB";
 }
 let chatParamsEditor = null;
+let ejecting = false, loadTimer, runtimeRevision = 0;
+const awaitingResponse = new Set();
+function showWorker() {
+  const panel = $("chat-worker"), bar = $("load-progress"), eject = $("eject-model");
+  const loading = inventory.workers?.filter(w => w.status === "loading") || [];
+  const worker = loading.find(w => w.active === current().model) || loading[0] || inventory;
+  const busy = inventory.scheduler?.running.some(r => r.scope === "chat" && r.model === worker.active);
+  const model = worker.active;
+  panel.hidden = !model || inventory.unreachable || !["loading","ready"].includes(worker.status);
+  if (panel.hidden) return;
+  const pending = worker.status === "loading";
+  panel.dataset.loading = String(pending);
+  const progress = worker.load_progress;
+  $("worker-name").textContent = $("worker-name").title = modelName(model);
+  $("worker-state").textContent = ejecting ? "Ejecting…" : pending ?
+    (progress && progress.done === progress.total ? "Starting…" : "Loading into RAM") :
+    (worker.ssd_active ? "SSD offload" : "Loaded");
+  bar.hidden = !pending;
+  if (pending && progress?.total) {
+    bar.max = progress.total;
+    bar.value = progress.done;
+    $("worker-size").textContent = Math.floor(100 * progress.done / progress.total) + "% · " +
+      bytes(progress.done) + " / " + bytes(progress.total);
+  } else {
+    bar.removeAttribute("value");
+    $("worker-size").textContent = !pending && worker.model_bytes ? bytes(worker.model_bytes) + " weights" :
+      worker.rss_bytes ? bytes(worker.rss_bytes) + " RAM" : "";
+  }
+  eject.hidden = pending || !inventory.can_eject;
+  eject.disabled = ejecting || Boolean(busy);
+  eject.dataset.model = model;
+  eject.title = busy ? "Stop generation before ejecting." : "Release " + modelName(model) + " from memory";
+}
+// Poll just the workers during startup. Avoid scanning model folders at this rate.
+async function trackLoad() {
+  clearTimeout(loadTimer);
+  if (!awaitingResponse.size || !inventory.can_eject) return;
+  const revision = runtimeRevision;
+  try {
+    const res = await fetch("/api/chat/runtime", {cache:"no-store"});
+    if (!res.ok) return;
+    const data = await res.json();
+    if (revision === runtimeRevision && awaitingResponse.size) {
+      inventory = {...inventory, ...data};
+      telemetry();
+    }
+  } catch { /* The normal inventory poll handles connection failures. */ }
+  finally {
+    clearTimeout(loadTimer);
+    if (awaitingResponse.size) loadTimer = setTimeout(trackLoad, 350);
+  }
+}
+$("eject-model").onclick = async event => {
+  const model = event.currentTarget.dataset.model;
+  if (ejecting || !model) return;
+  ejecting = true;
+  telemetry(); updateControls();
+  try {
+    const res = await fetch("/api/chat/eject", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({model})});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || "Could not eject the model.");
+    runtimeRevision++;
+    inventory = {...inventory, ...data};
+    notice("Ejected " + modelName(model) + ". Send a message to load it again.");
+  } catch (error) { notice(error.message); }
+  finally {
+    ejecting = false;
+    telemetry(); updateControls();
+    if (pollPending) await pollPending;
+    poll();
+  }
+};
 function telemetry() {
+  showWorker();
   const chat = current();
   const model = inventory.models.find(m => m.id === chat.model);
   const worker = inventory.workers?.find(w => w.active === chat.model) || inventory;
@@ -110,11 +202,13 @@ function telemetry() {
   $("prompt-count").textContent = Number.isFinite(u.prompt_tokens) ? fmt.format(u.prompt_tokens) : "—";
   $("output-count").textContent = Number.isFinite(u.completion_tokens) ? fmt.format(u.completion_tokens) : "—";
   $("speed").textContent = last?.speed > 0 ? last.speed.toFixed(1) + " tok/s" : "—";
-  const savedCtx = window.LMengineParams?.getModelParams("chat", chat.model)?.context_length;
-  const activeCtx = selectedActive && Number.isFinite(worker.active_ctx) ? worker.active_ctx : (savedCtx || inventory.default_ctx);
+  const settings = window.LMengineParams?.getModelParams("chat", chat.model);
   const nativeCtx = model?.native_context;
+  const automatic = inventory.auto_context && model?.backend === "mlx" && settings?.max_tokens === -1;
+  const nextCtx = settings?.context_length || (automatic && nativeCtx) || inventory.default_ctx;
+  const activeCtx = selectedActive && Number.isFinite(worker.active_ctx) ? worker.active_ctx : nextCtx;
   $("runtime-ctx").textContent = activeCtx
-    ? `${fmt.format(activeCtx)}${nativeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
+    ? `${fmt.format(activeCtx)}${nativeCtx && nativeCtx !== activeCtx ? ` / ${fmt.format(nativeCtx)}` : ""}`
     : (nativeCtx ? `Native ${fmt.format(nativeCtx)}` : "—");
   $("weights").textContent = bytes(selectedActive ? worker.model_bytes : null);
   $("memory-context-row").hidden = !(selectedActive && worker.context_bytes > 0);
@@ -127,14 +221,14 @@ function ssdControls() {
   const available = Boolean(inventory.ssd_available);
   const toggle = $("ssd-toggle"), budget = $("ssd-budget");
   const params = window.LMengineParams?.getModelParams("chat", chat.model);
-  const incompatible = (params?.inference_mode || "off") !== "off" || (params?.optimization || "off") !== "off";
+  const incompatible = (model?.variant_mode || "off") !== "off" || (params?.optimization || "off") !== "off";
   toggle.disabled = !eligible || !available || running.has(chat.id) || inventory.unreachable || (incompatible && !chat.use_ssd);
   toggle.checked = eligible && Boolean(chat.use_ssd);
   budget.disabled = toggle.disabled || !toggle.checked;
   if (document.activeElement !== budget) budget.value = chat.ram_budget_gb ?? "";
   $("ssd-help").textContent = !eligible ? (model?.ssd?.reason || "Available for supported MoE GGUF models.") :
     !available ? "Build the InferSSD engine to enable offload." :
-    incompatible ? "Turn off inference modes and optimization before enabling SSD offload." :
+    incompatible ? "Choose the original model and turn off Optimize to use SSD offload." :
     toggle.checked ? "MoE experts stream from SSD. Lower RAM use trades speed for disk reads. Applies on the next reply." :
     "Stream MoE experts from SSD to fit larger models. Enable before your next reply.";
 }
@@ -144,10 +238,12 @@ function poll() {
   return pollPending;
 }
 async function refreshInventory() {
+  const revision = runtimeRevision;
   try {
     const res = await fetch("/api/models", {cache:"no-store"});
     if (!res.ok) throw new Error();
     const result = await res.json();
+    if (revision !== runtimeRevision) return;
     const oldModels = inventory.models;
     inventory = result;
     if (JSON.stringify(oldModels) !== JSON.stringify(result.models) || !current().model) {
@@ -244,32 +340,87 @@ function sidebar() {
     return row;
   }));
 }
-function withCodeBlocks(container,text) {
-  container.replaceChildren();
-  const segments = text.split("```");
-  segments.forEach((part,i) => {
-    if (i % 2 === 0) container.append(document.createTextNode(part));
-    else {
-      const content = part.replace(/^[\w+#.-]*\r?\n/, "");
-      container.append(el("pre", "", content));
+const thinkingExpanded = new Map();
+
+// Keep protocol parsing local to the model that generated each message.
+// Old conversations without template metadata use the known marker set.
+function splitThinking(text, pending, format) {
+  let answer = "", thought = "", thinking = false, fence = null;
+  const parts = [];
+  const uses = key => !format || format.protocols.includes(key);
+  const pairs = format?.thinking ?? [["<think>", "</think>"], ["<thinking>", "</thinking>"],
+    ["<longcat_think>", "</longcat_think>"], ["<|think:start|>", "<|think:end|>"]];
+  const markers = [];
+  const add = (key, values, action = "skip") => {
+    if (uses(key)) for (const value of values) markers.push([value, action]);
+  };
+  for (const [start, end] of pairs) markers.push([start,"open"], [end,"close"]);
+  add("channel", ["<|channel>thought", "<|channel>analysis"], "open");
+  add("channel", ["<channel|>", "<|channel>final", "<|channel>commentary"], "close");
+  add("harmony", ["<|channel|>analysis", "<|channel|>thought"], "open");
+  add("harmony", ["<|channel|>final", "<|channel|>commentary", "<|end|>", "<|start|>assistant"], "close");
+  add("harmony", ["<|message|>", "<|return|>", "<|call|>", "<|constrain|>"]);
+  add("chatml", ["<|im_start|>assistant", "<|im_end|>"]);
+  add("turn", ["<|turn>model", "<turn|>"]);
+  add("gemma", ["<start_of_turn>model", "<end_of_turn>"]);
+  add("llama", ["<|start_header_id|>assistant<|end_header_id|>", "<|eot_id|>", "<|begin_of_text|>", "<|end_of_text|>"]);
+  add("inst", ["[INST]", "[/INST]", "<s>", "</s>"]);
+  add("xtml", ["<|open|>response<|sep|>", "<|close|>response<|sep|>", "<|end_of_msg|>"]);
+  if (!format) add("legacy", ["<bos>", "<eos>", "<|endoftext|>", "<|eot|>", "<|eom_id|>"]);
+  const append = value => { if (thinking) thought += value; else answer += value; };
+  for (let i = 0; i < text.length;) {
+    if (i === 0 || text[i - 1] === "\n") {
+      const marker = text.slice(i).match(/^ {0,3}(\x60{3,}|~{3,})([^\n]*)(?:\n|$)/);
+      if (marker && (!fence || (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()))) {
+        fence = fence ? null : marker[1];
+        append(marker[0]); i += marker[0].length; continue;
+      }
     }
-  });
+    if (!fence && text[i] === "\x60") {
+      const ticks = text.slice(i).match(/^\x60+/)[0];
+      const end = text.indexOf(ticks, i + ticks.length);
+      if (end >= 0) {
+        append(text.slice(i, end + ticks.length));
+        i = end + ticks.length; continue;
+      }
+    }
+    if (!fence && (text[i] === "<" || text[i] === "[")) {
+      const tail = text.slice(i, i + 80).toLowerCase();
+      const match = markers.find(([tag]) => tail.startsWith(tag.toLowerCase()));
+      if (match) {
+        const [tag, action] = match;
+        if (action === "open") thinking = true;
+        if (action === "close") {
+          if (thought.trim()) parts.push(thought.trim());
+          thought = ""; thinking = false;
+        }
+        i += tag.length; continue;
+      }
+      if (pending && markers.some(([tag]) => tag.toLowerCase().startsWith(tail))) break;
+    }
+    append(text[i++]);
+  }
+  if (thought.trim()) parts.push(thought.trim());
+  return {answer, reasoning:parts.join("\n\n"), thinking};
 }
-function cleanResponse(value) {
-  let text = value || "";
-  // Hide chat protocol markers while retaining normal text and code.
-  text = text
-    .replace(/<\|(?:im_start|start_header_id|start)\|>\s*(?:assistant|model|user|system|developer)?\s*(?:<\|end_header_id\|>)?\s*/g, "")
-    .replace(/<start_of_turn>(?:model|user|system)?\s*/g, "")
-    .replace(/<\|turn>(?:model|user|system)?\s*(?:<\|channel>(?:final|analysis)\s*)?/g, "")
-    .replace(/<\|channel\|?>\s*(?:final|analysis|commentary|thought)\s*/g, "")
-    .replace(/<\|(?:im_end|eot_id|eom_id|eot|end_of_text|begin_of_text|endoftext|end_header_id|start_header_id|im_start|start|return|call|constrain|message|end|assistant|user|system|finetune_right_pad_id)\|>/g, "")
-    .replace(/<(?:end_of_turn|start_of_turn|bos|eos|s|\/s)>|<turn\|>|<channel\|>|<\|(?:turn|channel|message|end|endoftext)>|\[\/?INST\]/g, "");
-  try {
-    const message = JSON.parse(text);
-    if (message && message.role === "assistant" && typeof message.content === "string") text = message.content;
-  } catch {}
-  return text;
+
+function displayParts(msg) {
+  const format = msg.chatFormat;
+  let text = msg.content || "";
+  const explicit = msg.reasoning || msg.reasoning_content || "";
+  if ((!format || format.protocols.includes("assistant_json")) && text.trimStart().startsWith("{")) {
+    try {
+      const message = JSON.parse(text);
+      if (message?.role === "assistant" && typeof message.content === "string") text = message.content;
+    } catch {}
+  }
+  if (!explicit && msg.thinkingPrefix) text = msg.thinkingPrefix + text;
+  const split = splitThinking(text, msg.pending, format);
+  return {
+    answer: split.answer.trimStart(),
+    reasoning: [explicit, split.reasoning].filter(Boolean).join("\n\n"),
+    thinking: split.thinking,
+  };
 }
 function showRaw(msg) {
   const tokenInfo = Array.isArray(msg.raw?.response_token_ids)
@@ -288,62 +439,76 @@ function showRaw(msg) {
   };
   $("raw-dialog").showModal();
 }
-function displayParts(msg) {
-  let rawText = msg.content || "";
-  const extraReasoning = [];
-  rawText = rawText
-    .replace(/<\|channel>thought\s*([\s\S]*?)(?:<channel\|>|$)/g, (_, inner) => {
-      const cleaned = cleanResponse(inner).trim();
-      if (cleaned) extraReasoning.push(cleaned);
-      return "";
-    })
-    .replace(/<\|channel\|>(?:thought|analysis)(?:\s*<\|message\|>)?\s*([\s\S]*?)(?=<\|end\|>|<\|start\|>|<\|channel\|>(?:final|commentary)|$)/g, (_, inner) => {
-      const cleaned = cleanResponse(inner).trim();
-      if (cleaned) extraReasoning.push(cleaned);
-      return "";
-    });
-  const text = cleanResponse(rawText);
-  const open = text.indexOf("<think>");
-  if (open < 0) {
-    return {
-      answer: text,
-      reasoning: [cleanResponse(msg.reasoning), ...extraReasoning].filter(Boolean).join("\n"),
-    };
+function renderText(container, text) {
+  // A desktop server started before an asset update can serve a newer page
+  // while the Markdown script is still unavailable. Keep chat usable.
+  if (window.LMengineMarkdown?.render) {
+    try {
+      window.LMengineMarkdown.render(container, text);
+      return;
+    } catch (error) {
+      console.warn("Could not format the message. Showing plain text.", error);
+    }
   }
-  const end = text.indexOf("</think>", open + 7);
-  return {
-    answer: text.slice(0, open) + (end >= 0 ? text.slice(end + 8).trimStart() : ""),
-    reasoning: [cleanResponse(msg.reasoning), ...extraReasoning, text.slice(open + 7, end < 0 ? undefined : end).trim()].filter(Boolean).join("\n"),
-  };
+  container.style.whiteSpace = "pre-wrap";
+  container.textContent = text;
+}
+function lengthNotice(msg) {
+  // Use the limits that applied when this reply ran. Later edits to the model's
+  // settings must not change the explanation on an old message.
+  const generated = msg.usage?.completion_tokens;
+  if (msg.outputCap > 0 && generated >= msg.outputCap) {
+    return "Output cap reached (" + fmt.format(msg.outputCap) + " tokens)";
+  }
+  const used = (msg.usage?.total_tokens ?? (msg.usage?.prompt_tokens + generated)) +
+    (msg.inference?.latent_steps || 0);
+  if (msg.contextWindow > 0 && used >= msg.contextWindow) {
+    return "Context window full (" + fmt.format(msg.contextWindow) + " tokens)";
+  }
+  if (msg.outputCap > 0 && !Number.isFinite(generated)) return "Output cap reached";
+  return "Generation stopped at a length limit";
 }
 function renderMessages() {
   const chat = current(), msgBox = $("messages");
   const transcript = $("transcript"), previousScroll = transcript.scrollTop;
-  const opened = new Set([...msgBox.querySelectorAll("details[open]")].map(d => d.dataset.id));
+  for (const detail of msgBox.querySelectorAll("details.thinking-block")) {
+    thinkingExpanded.set(detail.dataset.id, detail.open);
+  }
   $("empty-state").hidden = chat.messages.length > 0;
   msgBox.replaceChildren(...chat.messages.map(msg => {
     const node = el("article", "message " + msg.role);
     if (msg.role === "user") {
-      const body=el("div", "message-body"); body.textContent = msg.content; node.append(body); return node;
+      const body=el("div", "message-body"); renderText(body, msg.content); node.append(body); return node;
     }
     const head = el("div", "message-head"); head.append(icon("mark"), document.createTextNode(modelName(msg.model) + (msg.ssd ? " · SSD" : ""))); node.append(head);
-    const {answer,reasoning} = displayParts(msg);
-    if (reasoning) {
-      const details = el("details"); details.dataset.id = msg.id; details.open = opened.has(msg.id);
-      details.append(el("summary","","Reasoning"), el("div","reason-body",reasoning)); node.append(details);
+    const {answer,reasoning,thinking} = displayParts(msg);
+    if (reasoning || thinking) {
+      const details = el("details", "thinking-block");
+      details.dataset.id = chat.id + "/" + msg.id;
+      details.open = thinkingExpanded.get(details.dataset.id) || false;
+      details.addEventListener("toggle", () => {
+        if (details.isConnected) thinkingExpanded.set(details.dataset.id, details.open);
+      });
+      const thoughtBody = el("div", "reason-body");
+      renderText(thoughtBody, reasoning || "Thinking…");
+      details.append(el("summary","", msg.pending ? "Thinking…" : "Thinking"), thoughtBody); node.append(details);
     }
-    const body = el("div","message-body"); withCodeBlocks(body,answer); node.append(body);
+    const body = el("div","message-body"); renderText(body,answer); node.append(body);
+    if (!answer.trim() && !msg.pending && !msg.error && !msg.stopped) {
+      body.textContent = reasoning ? "The model stopped after thinking without a final answer." :
+        "The model returned no text. Try a shorter prompt or the original model.";
+    }
     if (!answer && !reasoning && msg.pending) node.append(el("div","reply-pending","Waiting for first token…"));
     const meta = el("div","message-meta");
     const status = [];
     if (msg.inference?.experimental) {
       const {mode, passes, latent_steps} = msg.inference;
-      status.push(({loop:"Loop", coconut:"Coconut", both:"Both"})[mode] + " · " +
+      status.push(({loop:"Loop", coconut:"Coconut", both:"Loop + Coconut"})[mode] + " · " +
         passes + (passes === 1 ? " pass" : " passes") + " · " + latent_steps + " latent");
     }
     if (msg.error) status.push(msg.error);
     if (msg.stopped) status.push("Stopped");
-    if (msg.limited) status.push("Reached response limit");
+    if (msg.limited && !msg.pending) status.push(lengthNotice(msg));
     if (msg.usage && Number.isFinite(msg.usage.completion_tokens)) status.push(fmt.format(msg.usage.completion_tokens) + " tokens");
     if (msg.speed > 0) status.push(msg.speed.toFixed(1) + " tok/s");
     if (msg.prefill > 0) status.push(fmt.format(Math.round(msg.prefill)) + " prompt tok/s");
@@ -369,7 +534,7 @@ function updateControls() {
   const stop = running.has(current().id);
   $("send").classList.toggle("is-stop", Boolean(stop));
   $("send").setAttribute("aria-label", stop ? "Stop generation" : "Send message");
-  $("send").disabled = !stop && (window.LMengineQuick?.saving() || !$("prompt").value.trim() ||
+  $("send").disabled = !stop && (ejecting || window.LMengineQuick?.saving() || !$("prompt").value.trim() ||
     !inventory.models.some(m => m.id === current().model && m.available !== false) || Boolean(inventory.unreachable));
   const selected = inventory.models.find(m => m.id === current().model);
   $("model-compatibility").textContent = selected?.reason || "";
@@ -461,7 +626,7 @@ async function send() {
   if (running.has(chat.id)) { running.get(chat.id).abort(); return; }
   const text=$("prompt").value.trim();
   if (!text || !chat.model) return;
-  if (window.LMengineQuick?.saving()) return;
+  if (ejecting || window.LMengineQuick?.saving()) return;
   if (chat.use_ssd && !$("ssd-budget").reportValidity()) return;
   notice("");
   const model = chat.model;
@@ -474,7 +639,8 @@ async function send() {
     const {answer,reasoning}=displayParts(m);
     return {role:"assistant",content:answer,...(reasoning ? {reasoning_content:reasoning} : {})};
   });
-  const reply = {id:newId(),role:"assistant",model,ssd:use_ssd,content:"",reasoning:"",pending:true};
+  const chatFormat = inventory.models.find(item => item.id === model)?.chat_format;
+  const reply = {id:newId(),role:"assistant",model,chatFormat,ssd:use_ssd,content:"",reasoning:"",pending:true};
   const controller = new AbortController();
   running.set(chat.id, controller);
   if (chat.title === "New conversation" && chat.messages.length === 1) chat.title = text.slice(0,64);
@@ -482,24 +648,31 @@ async function send() {
   let first, last;
   try {
     await settingsReady;
+    await chatParamsEditor?.pendingSave();
     const modelParams = { ...(window.LMengineParams?.getModelParams("chat", model) || {}) };
     const systemPrompt = chat.systemPrompt?.trim() ? chat.systemPrompt : (modelParams.system_prompt || "");
     delete modelParams.system_prompt;
     delete modelParams.use_ssd;
     delete modelParams.ram_budget_gb;
-    if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
     if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
     const sentAt = performance.now();
+    awaitingResponse.add(chat.id);
+    if (awaitingResponse.size === 1) loadTimer = setTimeout(trackLoad, 120);
     const response=await fetch("/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({model,messages,use_ssd,ram_budget_gb,include_raw:true,stream:true,stream_options:{include_usage:true},...modelParams}),signal:controller.signal});
+    awaitingResponse.delete(chat.id);
+    poll();
     if (!response.ok) {
       const detail=await response.text();
       let problem; try { problem=JSON.parse(detail).error; } catch {}
       throw new Error((typeof problem==="string" ? problem : problem?.message) || detail.slice(0,300) || response.statusText);
     }
+    reply.outputCap = Number(response.headers?.get("X-LMEngine-Max-Tokens")) || modelParams.max_tokens;
+    reply.contextWindow = Number(response.headers?.get("X-LMEngine-Context")) || modelParams.context_length;
     await readEvents(response,event => {
       if (event.error) throw new Error(event.error.message || String(event.error));
       const delta=event.choices?.[0]?.delta || {};
+      if (event.thinking_prefix) reply.thinkingPrefix = event.thinking_prefix;
       if (event.choices?.[0]?.finish_reason === "length") reply.limited = true;
       if (delta.content || delta.reasoning_content || delta.reasoning) {
         last=performance.now(); if (first == null) { first=last; reply.firstMs = first - sentAt; }
@@ -528,12 +701,15 @@ async function send() {
     if (!reply.speed && count > 1 && last > first) reply.speed=(count-1)*1000/(last-first);
   } catch (error) {
     if (controller.signal.aborted) reply.stopped=true;
-    else { reply.error="Generation failed"; if (state.active === chat.id) notice(error.message); }
+    else { reply.error=error.message || "Generation failed"; if (state.active === chat.id) notice(reply.error); }
   } finally {
+    awaitingResponse.delete(chat.id);
     delete reply.pending;
     running.delete(chat.id); chat.updated=Date.now();
     if (state.active === chat.id) { renderMessages(); telemetry(); }
-    sidebar(); updateControls(); save(); poll();
+    sidebar(); updateControls(); save();
+    if (pollPending) await pollPending;
+    poll();
   }
 }
 function syncParamsDialogModel() {
@@ -596,7 +772,9 @@ $("close-sidebar").onclick = () => mobileSidebar(false);
 $("scrim").onclick = () => mobileSidebar(false);
 $("models").onchange = e => {
   current().model=e.target.value;
-  if (!inventory.models.find(m => m.id === e.target.value)?.ssd?.eligibleMoE) current().use_ssd=false;
+  const selected = inventory.models.find(m => m.id === e.target.value);
+  if (!selected?.ssd?.eligibleMoE || selected.variant_mode) current().use_ssd=false;
+  notice("");
   syncParamsDialogModel();
   syncSystemPromptUI();
   telemetry(); updateControls(); save();
@@ -622,5 +800,5 @@ for (const btn of document.querySelectorAll("[data-prompt]")) btn.onclick=() => 
 };
 
 window.addEventListener("models-updated", poll);
-const settingsReady = window.LMengineParams?.refreshSettings().then(() => { syncParamsDialogModel(); syncSystemPromptUI(); telemetry(); }).catch(() => {});
+let settingsReady = window.LMengineParams?.refreshSettings().then(() => { syncParamsDialogModel(); syncSystemPromptUI(); telemetry(); }).catch(() => {});
 renderAll(); poll(); setInterval(poll, 2000);

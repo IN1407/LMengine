@@ -286,6 +286,14 @@ impl Decoder {
             .unwrap_or_default();
         let mut event = json!({"id":format!("chatcmpl-{}",stamp.as_nanos()), "created":stamp.as_secs(),
             "model":self.config.alias,"object":if stream {"chat.completion.chunk"} else {"chat.completion"}});
+        // Some templates open a reasoning span in the prompt, before the
+        // first generated token. Keep the raw prompt and token IDs intact.
+        for marker in ["<think>", "<thinking>", "<|channel>thought", "<|channel|>analysis<|message|>"] {
+            if prompt.trim_end().ends_with(marker) {
+                event["thinking_prefix"] = json!(marker);
+                break;
+            }
+        }
         let mut sink = if stream {
             Some(stream::Events::start(
                 request.take().ok_or("Missing stream")?,

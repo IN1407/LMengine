@@ -134,3 +134,15 @@ class NativeModeTests(unittest.TestCase):
                         self.assertEqual(data["inference"]["passes"], passes)
                         self.assertEqual(data["inference"]["latent_steps"], steps)
                         np.testing.assert_allclose(data["logits"], expected, atol=4e-4, rtol=2e-3)
+                # Exercise actual packed operators and biases for each supported
+                # GGUF family, including GPT-2's transposed Conv1D projections.
+                from littlebit_runtime.packing import initialize_gguf
+                packed = root / "packed.gguf"
+                initialize_gguf(path, packed, lambda *_: None)
+                command[2] = str(packed)
+                result = subprocess.run(command, capture_output=True, timeout=45)
+                self.assertEqual(result.returncode, 0, result.stderr[-1000:].decode(errors="replace"))
+                trace = json.loads(result.stdout)
+                self.assertEqual(trace["inference"]["mode"], "both")
+                self.assertTrue(np.isfinite(trace["logits"]).all())
+                self.assertFalse(np.allclose(trace["logits"], data["logits"]))

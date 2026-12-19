@@ -139,15 +139,37 @@ def load_model(path, device="cpu", trust_remote_code=False):
     return model.to(device).eval(), model.config
 
 
+@torch.inference_mode()
 def forward_tokens(model, input_ids, state=None):
     if input_ids.ndim != 2 or not input_ids.shape[1]:
         raise ValueError("Expected [batch, nonempty sequence] token IDs")
+    hidden, state = forward_hidden(model, model.model.embed_tokens(input_ids.to(model.lm_head.weight.device)), state)
+    return model.lm_head(hidden), state
+
+
+class OuroFeedback:
+    """Run the checkpoint's trained iterations exactly once per position."""
+
+    def __init__(self, plan):
+        self.plan = plan
+
+    def forward_tokens(self, model, input_ids, state=None):
+        fresh = state is None
+        x = model.model.embed_tokens(input_ids)
+        hidden, state = forward_hidden(model, x, state)
+        if fresh:
+            for _ in range(self.plan.latent_steps):
+                hidden, state = forward_hidden(model, hidden[:, -1:, :], state)
+        return model.lm_head(hidden[:, -1:, :]), state
+
+
+def forward_hidden(model, x, state):
+    length = x.shape[1]
     offset, old = (0, {}) if state is None else state
     cfg = model.config
-    if offset + input_ids.shape[1] > cfg.max_position_embeddings:
+    if offset + length > cfg.max_position_embeddings:
         raise ValueError("Ouro maximum positions exceeded")
     with torch.inference_mode():
-        x = model.model.embed_tokens(input_ids.to(model.lm_head.weight.device))
         caches, hidden, gates = {}, [], []
         for iteration in range(cfg.total_ut_steps):
             for index, layer in enumerate(model.model.layers):
@@ -169,4 +191,4 @@ def forward_tokens(model, input_ids, state=None):
             indices = reached.float().argmax(-1)
             indices = torch.where(reached.any(-1), indices, len(hidden) - 1)
             selected = torch.stack(hidden, 2).gather(2, indices[..., None, None].expand(-1, -1, 1, cfg.hidden_size)).squeeze(2)
-        return model.lm_head(selected), (offset + input_ids.shape[1], caches)
+        return selected, (offset + length, caches)

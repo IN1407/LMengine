@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 
 from . import runtime_core
 from .parameters import validate_param_value
 
 ARCHITECTURES = {"llama", "qwen2", "qwen3", "gpt2"}
+QWEN4 = {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}
+MLX_ARCHES = (
+    ARCHITECTURES | QWEN4 | {"qwen3_moe", "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"}
+)
+HF_ARCHES = ARCHITECTURES | {"mistral", "mixtral", "qwen2_moe", "qwen3_moe", "phi3", "opt"}
 MODES = ("off", "loop", "coconut", "both")
 
 
@@ -58,8 +63,19 @@ def unsupported_reason(model):
         return model.reason or "This model is unavailable."
     if model.backend.startswith("coconut-"):
         return "This checkpoint already runs its trained Coconut adapter."
-    if model.architecture not in ARCHITECTURES:
-        return "Experimental passes support Llama, Qwen2, Qwen3 and GPT-2."
+    if model.architecture == "ouro" and model.backend.startswith("torch-"):
+        if type(model.trained_passes) is int and 2 <= model.trained_passes <= 8:
+            return None
+        return "This Ouro checkpoint requires its own recurrent depth."
+    supported = (
+        MLX_ARCHES
+        if model.backend == "mlx"
+        else HF_ARCHES
+        if model.backend.startswith("hf-")
+        else ARCHITECTURES
+    )
+    if model.architecture not in supported:
+        return f"Loop and Coconut need an embedding and cache adapter for {model.architecture or 'this decoder'} on {model.backend}."
     if model.id.startswith("gguf/"):
         from .cli import native_binary
 
@@ -73,8 +89,25 @@ def unsupported_reason(model):
 
 
 def validate_load(model, options, use_ssd):
+    pinned = getattr(model, "variant_mode", None)
+    if pinned is not None:
+        if options.get("inference_mode", pinned) != pinned:
+            raise ValueError(
+                "This variant has a fixed inference mode. Select another variant or the original model."
+            )
+        options = {**options, "inference_mode": pinned}
     plan = InferencePlan.parse(options)
+    if model.architecture == "ouro" and model.backend.startswith("torch-") and plan.mode != "off":
+        if options.get("loop_passes", model.trained_passes) != model.trained_passes:
+            raise ValueError("Ouro uses the checkpoint's trained recurrent depth.")
+        plan = InferencePlan("both" if plan.latent_steps else "loop", model.trained_passes, plan.latent_steps)
     profile = options.get("optimization", "off")
+    if (
+        model.backend == "mlx"
+        and options.get("kv_bits") is not None
+        and (plan.mode != "off" or model.overlay or model.architecture in QWEN4)
+    ):
+        raise ValueError("This MLX decoder requires full precision KV caches.")
     if plan.mode != "off":
         reason = unsupported_reason(model)
         if reason:
@@ -92,8 +125,6 @@ def validate_load(model, options, use_ssd):
             raise ValueError(
                 "Experimental GGUF passes require the default F16 KV cache and no context shifting."
             )
-        if model.backend == "mlx" and options.get("kv_bits") is not None:
-            raise ValueError("Experimental MLX passes require full precision KV caches.")
     if profile != "off" and (use_ssd or not model.id.startswith("gguf/")):
         raise ValueError("Optimization profiles require a native GGUF worker without SSD offload.")
     if profile == "basinkv":
@@ -116,7 +147,7 @@ class RecurrentTransformer:
         self.plan = plan
 
     def forward_tokens(self, model, input_ids, *, state=None):
-        if model.config.model_type not in ARCHITECTURES:
+        if model.config.model_type not in HF_ARCHES:
             raise ValueError("Unsupported decoder for experimental inference")
         fresh = state is None
         caches = [None] * self.plan.passes if fresh else state

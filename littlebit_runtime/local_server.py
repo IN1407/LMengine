@@ -8,7 +8,7 @@ import threading
 from urllib.parse import urlsplit
 
 from . import modes
-from .parameters import GENERATION_KEYS, LOAD_KEYS, validate_params
+from .parameters import GENERATION_KEYS, LOAD_KEYS, editor_params, validate_params
 from .web import Handler, WorkerSlot, reject_json_constant
 
 
@@ -226,7 +226,7 @@ class LocalServer:
             if not isinstance(params, dict):
                 raise ServerError("Expected a JSON object for params")
             try:
-                validated_params = validate_params(params, allow_none=True)
+                validated_params = validate_params(editor_params(params), allow_none=True)
             except ValueError as error:
                 raise ServerError(str(error)) from error
             candidate_cfg = dict(existing_cfg)
@@ -277,7 +277,7 @@ class LocalServer:
                 try:
                     slot.select(model, use_ssd=effective_ssd,
                                 ram_budget_gb=effective_budget if effective_ssd else None,
-                                cancelled=slot.closing.is_set, load_options=candidate_cfg)
+                                cancelled=slot.closing.is_set, load_options=self.owner.load_options(model, candidate_cfg))
                 except Exception as exc:
                     error = str(exc) or "Model load failed."
                     slot.stop()

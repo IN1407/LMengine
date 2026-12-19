@@ -124,13 +124,18 @@ bool lf_prompt(Session * s, const char * request, const char ** prompt, size_t *
             common_chat_msg m;
             m.role = message.at("role").get<std::string>();
             m.content = message.at("content").get<std::string>();
+            if (m.role == "assistant") {
+                m.reasoning_content = message.value("reasoning_content", std::string{});
+            }
             inputs.messages.push_back(std::move(m));
         }
         if (body.contains("chat_template_kwargs")) {
             const auto & kwargs = body.at("chat_template_kwargs");
             if (kwargs.contains("enable_thinking")) {
                 inputs.enable_thinking = kwargs.at("enable_thinking");
-                inputs.chat_template_kwargs["enable_thinking"] = inputs.enable_thinking ? "true" : "false";
+            }
+            for (const auto & kv : kwargs.items()) {
+                inputs.chat_template_kwargs[kv.key()] = kv.value().dump();
             }
         }
         s->text = common_chat_templates_apply(s->templates.get(), inputs).prompt.str();

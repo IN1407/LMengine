@@ -20,8 +20,8 @@ svg { display: inline-block; width: 18px; height: 18px; fill: none; stroke: curr
 #layout { height: 100vh; height: 100dvh; display: grid; grid-template-columns: 276px minmax(0,1fr); overflow: hidden }
 #sidebar { position: relative; display: flex; flex-direction: column; min-height: 0; padding: 32px 18px 19px; background: #101f37; color: #ecf2fe; z-index: 2 }
 .brand { display: flex; gap: 12px; align-items: center; font-size: 23px; letter-spacing: -.055em; font-weight: 640; padding: 0 7px }
-.brand-mark { width: 34px; height: 34px; border-radius: 10px; background: #5d86ff; display: grid; place-items: center; color: white }
-.brand-mark svg { width: 25px; height: 25px; stroke-width: 2 }
+.brand-mark { width: 38px; height: 38px; border-radius: 50%; background: #000106; display: grid; place-items: center; overflow: hidden; flex-shrink: 0 }
+.brand-mark img { width: 100%; height: 100%; display: block; object-fit: cover }
 #new-chat { display: flex; align-items: center; gap: 10px; border-radius: 9px; height: 44px; background: #315dde; border: 1px solid #4e74ef; color: white; font-size: 14px; font-weight: 570; text-align: left; padding: 0 14px; margin: 34px 0 31px; transition: background .15s }
 #new-chat:hover { background: #3e6bec }
 .section-label { color: #98aecf; font-size: 10px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase; padding: 0 12px 10px }
@@ -169,7 +169,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-
 #layout { background: #070c16 }
 #sidebar { background: linear-gradient(180deg,#0c1625 0%,#09111e 100%); border-right: 1px solid #1e3045; color: #e7f2ff }
 .brand { color: #f2f8ff; letter-spacing: -.045em }
-.brand-mark { color: #dff7ff; background: linear-gradient(145deg,#168bf3,#2452d8); box-shadow: 0 0 25px #168dff3b, inset 0 1px #a1e7ff80 }
+.brand-mark { background: #000106; box-shadow: 0 0 16px #00c8ff33 }
 #new-chat { background: linear-gradient(120deg,#1265db,#1b82e8); border-color: #379df1; box-shadow: 0 6px 22px #0069d52b; font-weight: 600 }
 #new-chat:hover { background: linear-gradient(120deg,#1977f0,#2998f2) }
 .section-label { color: #7990ad }
@@ -255,3 +255,42 @@ dialog input { background: #0a1523; color: #e6f2ff; border-color: #3b5570 }
 #raw-dialog pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#06111e; border:1px solid #253f5e; border-radius:8px; padding:15px; color:#c7e5ff; font-size:12px; line-height:1.55; max-height:40vh; overflow:auto }
 .conversation.generating .select-chat::after { content:""; flex:none; width:7px; height:7px; margin-left:auto; border-radius:50%; background:#68d1af }
 #runtime-scheduler { margin:0 0 12px; color:#83e8cc; font-size:11px; font-variant-numeric:tabular-nums }
+
+/* Chat Markdown and expandable model thinking. */
+.message-body.markdown, .reason-body.markdown { white-space:normal; min-width:0 }
+.markdown p { white-space:pre-wrap; margin:0 0 .8em }
+.markdown > :last-child { margin-bottom:0 }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 {
+  margin:1.1em 0 .45em; line-height:1.3; color:inherit; font-weight:650;
+}
+.markdown > :first-child { margin-top:0 }
+.markdown h1 { font-size:1.55em }
+.markdown h2 { font-size:1.35em }
+.markdown h3 { font-size:1.16em }
+.markdown h4, .markdown h5, .markdown h6 { font-size:1em }
+.markdown strong { font-weight:750; color:#f2f7ff }
+.markdown ul, .markdown ol { margin:.4em 0 .9em; padding-left:1.6em }
+.markdown li { padding-left:.15em; margin:.2em 0; white-space:pre-wrap }
+.markdown a { color:#80d0ff; text-decoration:underline; text-underline-offset:3px }
+.markdown a:focus-visible, .code-toolbar button:focus-visible, .thinking-block summary:focus-visible {
+  outline:2px solid #80d0ff; outline-offset:3px;
+}
+.markdown blockquote { border-left:3px solid #416589; margin:.8em 0; padding:.2em 0 .2em 1em; color:#afc6dd }
+.markdown hr { border:0; border-top:1px solid #30445c; margin:1em 0 }
+.markdown code { font: .88em/1.55 ui-monospace, "SFMono-Regular", monospace;
+  background:#15283d; border-radius:4px; padding:.15em .35em; color:#d6edff; overflow-wrap:anywhere }
+.code-block { min-width:0; max-width:100%; margin:.8em 0; border:1px solid #2c425b; border-radius:9px; overflow:hidden; background:#050c15 }
+.code-toolbar { display:flex; justify-content:space-between; align-items:center; gap:12px;
+  padding:7px 12px; color:#99b5cf; background:#102033; font:11px/1.5 ui-monospace, monospace }
+.code-toolbar span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.code-toolbar button { flex:none; border:1px solid #304a65; border-radius:5px; padding:3px 8px;
+  background:#182f47; color:#cfe5fa; font:inherit; font-size:11px; cursor:pointer }
+.code-toolbar button:hover { background:#21435f }
+.message .code-block pre { border:0; border-radius:0; margin:0; max-width:100%; tab-size:4 }
+.message .code-block code { display:block; padding:0; background:none; border-radius:0;
+  color:inherit; font:inherit; overflow-wrap:normal; white-space:pre }
+.message .thinking-block { border:1px solid #2b435c; border-radius:10px; padding:0; margin:0 0 13px;
+  background:#0d1c2c; color:#aac3dc; font-size:13px }
+.thinking-block summary { padding:10px 13px; font-weight:600; color:#b9d8f2 }
+.thinking-block[open] summary { border-bottom:1px solid #243c53 }
+.thinking-block .reason-body { padding:13px; margin:0; max-height:55vh; overflow:auto }

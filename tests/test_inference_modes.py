@@ -127,3 +127,29 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(event["inference"]["latent_steps"], 2)
         self.assertEqual(event["inference"]["passes"], 2)
         self.assertIn("latent", event["raw"]["note"].lower())
+
+
+@torch.inference_mode()
+def test_additional_decoder_replay():
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from littlebit_runtime.modes import HF_ARCHES, ARCHITECTURES
+    ids = torch.tensor([[2, 3, 7]])
+    plan = InferencePlan.parse({"inference_mode": "both"})
+    for arch in sorted(HF_ARCHES - ARCHITECTURES):
+        options = dict(vocab_size=41, hidden_size=32, intermediate_size=64,
+                       num_hidden_layers=2, num_attention_heads=4,
+                       num_key_value_heads=2, max_position_embeddings=128,
+                       pad_token_id=0, eos_token_id=1, bos_token_id=2)
+        if arch == "opt":
+            options.update(ffn_dim=64, word_embed_proj_dim=16)
+        if arch in ("mixtral", "qwen2_moe", "qwen3_moe"):
+            options.update(num_local_experts=4, num_experts=4, num_experts_per_tok=2,
+                           moe_intermediate_size=32, shared_expert_intermediate_size=32)
+        torch.manual_seed(412)
+        model = AutoModelForCausalLM.from_config(AutoConfig.for_model(arch, **options)).eval()
+        backend = RecurrentTransformer(plan)
+        logits, caches = backend.forward_tokens(model, ids)
+        torch.testing.assert_close(logits, replay(model, ids, 2, 1), rtol=1e-4, atol=2e-5)
+        next_logits, caches = backend.forward_tokens(model, torch.tensor([[9]]), state=caches)
+        torch.testing.assert_close(next_logits, replay(model, ids, 2, 1, [9]), rtol=1e-4, atol=2e-5)
+        assert [cache.get_seq_length() for cache in caches] == [5, 5]

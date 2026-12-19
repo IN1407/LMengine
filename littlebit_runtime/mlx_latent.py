@@ -16,7 +16,7 @@ from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.cache import make_prompt_cache
 
 
-SUPPORTED_MODEL_TYPES = frozenset({"llama", "qwen2", "qwen3", "gpt2"})
+from .modes import MLX_ARCHES as SUPPORTED_MODEL_TYPES, QWEN4
 
 
 def _check_model(model):
@@ -48,6 +48,9 @@ def _gpt2_hidden(model, input_ids, cache, input_embeddings=None):
 def _hidden(model, input_ids, cache, input_embeddings=None):
     if model.model_type == "gpt2":
         return _gpt2_hidden(model, input_ids, cache, input_embeddings)
+    if model.model_type in QWEN4:
+        from .mlx_qwen4 import hidden
+        return hidden(model, input_ids, cache, input_embeddings)
     return model.model(input_ids, cache=cache, input_embeddings=input_embeddings)
 
 
@@ -73,7 +76,8 @@ def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
             hidden = _hidden(model, ids, cache, input_embeddings=hidden)
         mx.eval(hidden)
     if fresh:
-        dummy = mx.zeros((1, 1), dtype=input_ids.dtype)
+        boundary = model.args.eos_token_id if model.model_type in QWEN4 else 0
+        dummy = mx.full((1, 1), boundary[0] if isinstance(boundary, list) else boundary, dtype=input_ids.dtype)
         for _ in range(plan.latent_steps):
             hidden = hidden[:, -1:, :]
             for cache in caches:
@@ -84,9 +88,33 @@ def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
     return scores, caches
 
 
+def load_decoder(path, overlay=None):
+    import json
+    from mlx_lm import utils as lm_utils
+    from . import mlx_backend
+
+    config = json.loads((path / "config.json").read_text())
+    token_options = {"trust_remote_code": False, "local_files_only": True}
+    if config.get("model_type") in QWEN4:
+        from .mlx_qwen4 import load_text
+        model = load_text(path, config)
+        tokenizer = lm_utils.load_tokenizer(path, token_options, eos_token_ids=config.get("eos_token_id"))
+    elif overlay:
+        model, tokenizer = lm_utils.load(path, lazy=True, tokenizer_config=token_options, trust_remote_code=False)
+    else:
+        model, tokenizer = mlx_backend.load(path, tokenizer_config=token_options)
+    model = getattr(model, "language_model", model)
+    _check_model(model)
+    if overlay:
+        from .overlays import install
+        install(model, overlay)
+    if overlay or config.get("model_type") in QWEN4:
+        mlx_backend.materialize_weights(model)
+    return model, tokenizer, config.get("text_config", config)
+
+
 def serve_modes(args, plan):
     from mlx_lm.sample_utils import make_logits_processors, make_sampler
-    from . import mlx_backend
     from .reference import ReferenceEngine, serve_engine
 
     class MLXEngine(ReferenceEngine):
@@ -121,9 +149,7 @@ def serve_modes(args, plan):
                 history.append(ident)
                 tokens = token.astype(mx.int32).reshape(1, 1)
 
-    model, tokenizer, config = mlx_backend.load(
-        args.model, tokenizer_config={"trust_remote_code":False, "local_files_only":True}, return_config=True)
-    _check_model(model)
+    model, tokenizer, config = load_decoder(args.model, args.overlay)
     native_ctx = config.get("max_position_embeddings") or config.get("n_positions") or args.ctx_size
     engine = MLXEngine(model, None, tokenizer, args.alias or args.model.name, min(args.ctx_size, native_ctx))
     engine.plan = plan

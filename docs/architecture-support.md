@@ -49,14 +49,14 @@ For web discovery, place compatible `config.json`, weights and tokenizer files u
 
 ## Latent reasoning
 
-In the workspace, select **Loop**, **Coconut**, or **Both** for Llama, Qwen2, Qwen3
-or GPT-2. These switches use ordinary embeddings without checkpoint-specific
-markers. Each loop pass gets an independent KV cache at the same positions.
-Coconut adds one or more continuous positions after the prompt. Both repeats
-the model on those positions as well. The separate Rust GGUF worker was checked
-on CPU and Metal against all four architectures, including Qwen2. For trained
-marker protocols use the commands below. See [the controls](../README.md#inference-modes)
-and [measured behavior](runtime-validation.md#combined-mode-example).
+In the top bar, select **Loop**, **Coconut**, **LittleBit** or a combination,
+choose the source and click **Create model**. Loop reuses decoder weights with
+independent cache state at the same positions. Coconut adds continuous
+positions after the prompt. When selected together, Loop also applies to
+those positions. These operations on ordinary models require no text markers.
+For trained marker protocols use the commands below. See the [controls](../README.md#inference-modes),
+[variant compatibility and test results](variant-validation.md) and
+[previous measurements](runtime-validation.md#combined-mode-example).
 
 The described vector feedback matches [Coconut](https://arxiv.org/abs/2412.06769): a final normalized hidden vector becomes the next input embedding, retaining the cache and advancing the position. Useful reasoning requires latent-trained weights. The loop on ordinary weights does not establish improved reasoning.
 

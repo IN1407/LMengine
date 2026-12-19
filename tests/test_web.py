@@ -134,6 +134,23 @@ class WebTest(unittest.TestCase):
         with patch.object(web.subprocess, "check_output", return_value=b"10 1 100\n11 10 200\n12 11 300\n99 1 900\n"):
             self.assertEqual(web.resident_tree_bytes(10), 600 * 1024)
 
+    def test_loader_progress_tracks_materialized_weights_only_until_ready(self):
+        worker = web.Worker.__new__(web.Worker)
+        worker.diagnostics = []
+        worker.process = MagicMock(pid=1000, stdout=io.StringIO(
+            "littlebit_loading=0/100\nlittlebit_loading=34/100\n"
+            "littlebit_loading=101/100\nlittlebit_loading=0/0\n"))
+        worker.process.poll.return_value = None
+        worker.model = web.Model("mlx/test", "Test", "mlx", self.directory)
+        worker.state, worker.model_bytes = "loading", None
+        worker._read_logs()
+        slot = web.WorkerSlot(256)
+        slot.worker = worker
+        with patch.object(web, "resident_bytes", return_value=123):
+            self.assertEqual(slot.worker_status()["load_progress"], {"done": 34, "total": 100})
+            worker.state, worker.model_bytes = "ready", 100
+            self.assertIsNone(slot.worker_status()["load_progress"])
+
     def test_disconnect_during_model_load_stops_worker(self):
         engine = web.Engine(self.directory, "cpu", 256)
         model = web.Model("gguf/test.gguf", "Test", "cpu", self.directory / "test.gguf")
@@ -168,6 +185,7 @@ class WebTest(unittest.TestCase):
                         time.sleep(.01)
                     self.assertFalse(engine.lock.locked())
                     worker.stop.assert_called_once()
+                    self.assertIsNone(engine.worker)
             finally:
                 server.shutdown()
                 thread.join()

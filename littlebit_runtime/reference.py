@@ -176,9 +176,12 @@ class ReferenceEngine:
         self.plan = plan
         if plan.mode != "off":
             from . import transformers_backend
-            if backend is not transformers_backend:
-                raise ValueError("Use the Transformers adapter for repeated passes and latent feedback")
-            backend = RecurrentTransformer(plan)
+            if backend is transformers_backend:
+                backend = RecurrentTransformer(plan)
+            elif getattr(model.config, "model_type", None) == "ouro" and hasattr(backend, "OuroFeedback"):
+                backend = backend.OuroFeedback(plan)
+            else:
+                raise ValueError("Use a compatible decoder for repeated passes and latent feedback")
             ctx = min(ctx, getattr(model.config, "max_position_embeddings", ctx))
         self.model, self.backend, self.tokenizer, self.name, self.ctx = model, backend, tokenizer, name, ctx
         self.lock = threading.Lock()
@@ -252,6 +255,8 @@ class ReferenceEngine:
             raise ValueError(f"Prompt plus reply exceeds the {ctx}-position context limit")
         eos = getattr(self.tokenizer, "eos_token_ids", None) or getattr(self.tokenizer, "eos_token_id", None)
         eos_ids = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
+        from .chat_format import ReplyDecoder
+        decoder = ReplyDecoder(self.tokenizer, ids)
         generated, emitted, text, start, first = [], "", "", time.perf_counter(), None
         finish = "length"
         holdback = max((len(s) - 1 for s in stops), default=0)
@@ -265,7 +270,7 @@ class ReferenceEngine:
             generated.append(ident)
             if ident in eos_ids:
                 finish = "stop"
-            text = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+            text = decoder.decode(ident)
             stop_idx = _match_stop_sequence(text, stops) if stops else None
             if stop_idx is not None:
                 finish = "stop"
@@ -281,16 +286,14 @@ class ReferenceEngine:
             safe_prefix = stable_text[:max(len(emitted), emit_limit)]
             if not safe_prefix.startswith(emitted):
                 raise ValueError("Tokenizer changed an already streamed prefix")
-            delta = safe_prefix[len(emitted):]
+            yield from decoder.deltas(safe_prefix, len(emitted))
             emitted = safe_prefix
-            if delta:
-                yield {"choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
             if stop_idx is not None:
                 break
         # A truncated byte sequence cannot be completed after generation ends;
         # preserve the tokenizer's replacement character in the final output.
         if text.startswith(emitted) and text != emitted:
-            yield {"choices": [{"index": 0, "delta": {"content": text[len(emitted):]}, "finish_reason": None}]}
+            yield from decoder.deltas(text, len(emitted))
         elapsed = time.perf_counter() - start
         usage = {"prompt_tokens": len(ids), "completion_tokens": len(generated), "total_tokens": len(ids) + len(generated)}
         raw = {}
@@ -343,8 +346,10 @@ class ReferenceHandler(BaseHTTPRequestHandler):
             stream = body.get("stream", False)
             if not isinstance(stream, bool):
                 raise ValueError("stream must be a boolean")
-            content, usage, raw = "", None, None
+            content, reasoning, usage, raw = "", "", None, None
+            metadata = {}
             for chunk in self.server.engine.reply(body):
+                chunk["model"] = self.server.engine.name
                 if stream:
                     if not started:
                         self.send_response(200)
@@ -355,7 +360,9 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
                     self.wfile.flush()
                 else:
+                    metadata.update({k: chunk[k] for k in ("inference", "timings", "thinking_prefix") if k in chunk})
                     content += chunk["choices"][0]["delta"].get("content", "")
+                    reasoning += chunk["choices"][0]["delta"].get("reasoning_content", "")
                     usage = chunk.get("usage", usage)
                     raw = chunk.get("raw", raw)
                     finish = chunk["choices"][0]["finish_reason"]
@@ -363,9 +370,12 @@ class ReferenceHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
             else:
-                self.json_reply(200, {"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                message = {"role": "assistant", "content": content}
+                if reasoning:
+                    message["reasoning_content"] = reasoning
+                self.json_reply(200, {"model": self.server.engine.name, "choices": [{"index": 0, "message": message,
                                                   "finish_reason": finish}], "usage": usage,
-                                      **{k: chunk[k] for k in ("inference", "timings") if k in chunk},
+                                      **metadata,
                                       **({"raw": raw} if raw else {})})
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -392,6 +402,7 @@ def main(argv, *, serve=False):
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--ctx-size", type=int, default=4096)
     if serve:
+        parser.add_argument("--overlay", type=Path)
         parser.add_argument("--prefill-step-size", type=int, default=256)
         parser.add_argument("--inference-mode", choices=("off","loop","coconut","both"), default="off")
         parser.add_argument("--loop-passes", type=int, default=2)
@@ -415,6 +426,9 @@ def main(argv, *, serve=False):
         parser.error("ctx-size must be positive")
     model, _, backend = load(args.model, args.device, architecture=args.architecture,
                             trust_pickle=args.trust_pickle, trust_remote_code=args.trust_remote_code)
+    if serve and args.overlay:
+        from .overlays import install_torch
+        install_torch(model, args.overlay)
     tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer or args.model), local_files_only=True,
                                              trust_remote_code=args.trust_remote_code)
     arrays = {id(tensor): tensor for tensor in list(model.parameters()) + list(model.buffers())}

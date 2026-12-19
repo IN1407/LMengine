@@ -89,3 +89,17 @@ verification. Re-run entries as checks, prompts, and models improve.
 - **Failing check:** During development, the all-feature Cargo test executable could not resolve the native libraries outside the worker directory. Folder tests exposed noncanonical paths. The initial tiny1m live check also exceeded the model's 256-token budget.
 - **Next time, try:** Repeat the [reproduction commands](docs/runtime-validation.md#reproduction) with canonical temporary roots and explicit per-model token budgets.
 - **Solved on:** 2026-12-15 with Codex. Debug tests use the selected native library directory. Folder roots are canonicalized. The tiny1m request reserves at most 112 input and 96 output tokens. The all-feature suite and CPU and Metal live checks passed.
+
+---
+
+## [2026-12-19] Reliable answers from all seven saved variants
+
+- **Status:** `OPEN`
+- **Diagnosis:** `model-ceiling`
+- **Model / Harness:** Codex with LMengine, Qwen4-35B-A3B-MLX-4bit on Metal and SmolLM2-135M-Instruct Q8_0 on CPU and Metal
+- **Goal:** Preserve useful answers when any combination of Loop, Coconut and LittleBit runs after a restart.
+- **Prompt used:**
+  > Make every combination selectable and runnable from a local model folder. Check “What is the capital of France?” and “How many days are in a week?” on Qwen4 and “Name one color of the sky.” and “What is two plus two?” on SmolLM2.
+- **Context:** Working tree based on `cbbc909`. The builder uses independent decoder caches, continuous hidden-state feedback and actual binary projection factors. All sources were left intact.
+- **Failing check:** Follow [the variant reproduction commands](docs/variant-validation.md#reproduce) and require the expected answers in the 12-token replies. Qwen4 with Loop repeated “officially” instead of giving a week length. Loop + Coconut repeated “love” on the France prompt. The three-feature SmolLM2 reply contained only punctuation. Reducing the scope of packing improved some LittleBit-only replies. This did not fix recurrence. The results preclude a general production-quality claim.
+- **Next time, try:** Evaluate checkpoints trained for recurrent and latent feedback, then compare calibrated and trained binary factors against their original models on a larger held-out set. Require adapter-specific cache replay and answer checks before enabling additional architectures.

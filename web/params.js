@@ -5,13 +5,10 @@
   const GROUPS = [
     {
       id: 'runtime',
-      title: 'Inference & Optimization',
+      title: 'Server optimization',
       open: true,
       fields: [
-        { key: 'inference_mode', label: 'Inference mode', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['loop', 'Loop'], ['coconut', 'Coconut'], ['both', 'Both']], reload: true, hint: 'Untrained experiments can produce repetition or blank replies. Each pass has its own KV cache.' },
         { key: 'optimization', label: 'GGUF optimization', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['repeat', 'N-gram drafting'], ['prefill', 'Tuned prefill'], ['memory', 'Q8 KV cache'], ['basinkv', 'Betelgeuse BasinKV · CUDA']], reload: true, hint: 'Off by default. Drafting helps repeated text. Q8 KV may change output. Requires ordinary inference and SSD off.' },
-        { key: 'loop_passes', label: 'Loop passes', type: 'int', min: 2, max: 8, step: 1, reload: true, placeholder: '2', hint: '2–8 total passes at each position. More passes use more memory.' },
-        { key: 'latent_steps', label: 'Coconut steps', type: 'int', min: 1, max: 16, step: 1, reload: true, placeholder: '1', hint: '1–16 hidden positions before the first generated token.' },
       ],
     },
     {
@@ -19,10 +16,10 @@
       title: 'Context & Token Limits',
       open: true,
       fields: [
-        { key: 'context_length', label: 'Context window (tokens)', type: 'int', min: 1, placeholder: 'Default (e.g. 4096)', reload: true, hint: 'Runtime KV cache context size. Changing reloads model.' },
+        { key: 'context_length', label: 'Context window (tokens)', type: 'int', min: 1, placeholder: 'Default', reload: true, hint: 'Shared by the prompt, thinking and answer. Larger windows can use more memory.' },
         { key: 'max_input_tokens', label: 'Max input tokens', type: 'int', min: 1, placeholder: 'Unlimited', hint: 'Hard input token cap before sending to model.' },
         { key: 'overflow_policy', label: 'Overflow policy', type: 'select', options: [['', 'Default (Error)'], ['error', 'Return error when exceeded'], ['truncate', 'Truncate oldest turns (keep system + latest)']], hint: 'Action when formatted prompt exceeds Max input tokens.' },
-        { key: 'max_tokens', label: 'Max output tokens', type: 'int', min: -1, placeholder: '512 (-1 = unlimited)', hint: 'Use -1 for unlimited within context window.' },
+        { key: 'max_tokens', label: 'Max output tokens', type: 'int', min: -1, placeholder: '512', hint: 'Use -1 to remove the output cap. The context window still applies.' },
         { key: 'n_keep', label: 'Context keep tokens (n_keep)', type: 'int', min: -1, placeholder: '0 (-1 = keep prompt)', hint: 'GGUF prompt tokens preserved during KV context shift.' },
       ],
     },
@@ -162,6 +159,7 @@
     let activeModel = null;
     let modelMeta = null;
     let dirty = false;
+    let pendingSave = null;
 
     const root = document.createElement('div');
     root.className = 'params-editor';
@@ -209,6 +207,7 @@
     groupsWrap.className = 'params-groups';
 
     for (const group of GROUPS) {
+      if (group.id === 'runtime' && scope !== 'server') continue;
       const details = document.createElement('details');
       details.className = 'param-group';
       details.open = Boolean(group.open);
@@ -255,7 +254,7 @@
           hint.textContent = field.hint;
           label.append(hint);
         }
-        inputs.set(field.key, { field, control, hint });
+        inputs.set(field.key, { field, control, hint, label, details });
         grid.append(label);
       }
 
@@ -349,9 +348,6 @@
           if (key === 'max_tokens' && (n === 0 || n < -1)) {
             throw new Error('Max output tokens must be -1 or at least 1');
           }
-          if ((key === 'loop_passes' || key === 'latent_steps') && (n < field.min || n > field.max)) {
-            throw new Error(field.label + ' must be between ' + field.min + ' and ' + field.max);
-          }
           out[key] = n;
         } else if (field.type === 'float') {
           const n = Number(trimmed);
@@ -386,23 +382,25 @@
         ctxCtrl.placeholder = native ? `Default (Native: ${native.toLocaleString()})` : 'Default (4096)';
       }
       const disabled = !activeModel;
-      for (const { field, control, hint } of inputs.values()) {
+      for (const { field, control, hint, label, details } of inputs.values()) {
         control.disabled = disabled;
-        if (field.key === 'optimization' || field.key === 'inference_mode') {
-          const isMode = field.key === 'inference_mode';
-          const allowed = isMode ? modelMeta?.modes : modelMeta?.optimizations;
+        if (field.key === 'enable_thinking') {
+          label.hidden = modelMeta?.chat_format?.can_toggle_thinking === false;
+          control.disabled = disabled || label.hidden;
+        }
+        if (field.key === 'optimization') {
+          const allowed = modelMeta?.optimizations;
           for (const option of control.options || []) {
-            if (option.value === "basinkv") option.hidden = !allowed?.includes("basinkv");
+            if (option.value === 'basinkv') option.hidden = !allowed?.includes('basinkv');
             option.disabled = Boolean(option.value && option.value !== 'off' && allowed && !allowed.includes(option.value));
           }
-          if (hint) hint.textContent = !allowed || allowed.length > 1 ? field.hint :
-            isMode ? modelMeta.mode_reason || 'Unavailable for this model.' : 'Choose a native GGUF to use optimization profiles.';
-        } else if (field.key === 'loop_passes' || field.key === 'latent_steps') {
-          control.disabled = disabled || modelMeta?.modes?.length === 1;
+          control.disabled = disabled || allowed?.length === 1;
+          details.hidden = control.disabled;
+          if (hint) hint.textContent = control.disabled ? 'Choose a compatible GGUF model.' : field.hint;
         }
       }
-      saveBtn.disabled = disabled;
-      saveApplyBtn.disabled = disabled;
+      saveBtn.disabled = disabled || !!pendingSave;
+      saveApplyBtn.disabled = disabled || !!pendingSave;
       resetBtn.disabled = disabled;
       savePresetBtn.disabled = disabled;
       if (changedModel || forceRefresh) {
@@ -472,16 +470,23 @@
     });
 
     async function doSave(apply) {
-      if (!activeModel) return;
+      if (!activeModel || pendingSave) return;
+      const model = activeModel;
       try {
         const params = { ...readFields(), ...(getExtraParams ? getExtraParams() : {}) };
         showStatus(apply ? 'Saving and applying model configuration…' : 'Saving parameters…');
-        const res = await saveModelParams(scope, activeModel, params, { apply, replace: true });
+        saveBtn.disabled = saveApplyBtn.disabled = true;
+        pendingSave = saveModelParams(scope, model, params, { apply, replace: true });
+        const res = await pendingSave;
+        if (model !== activeModel) return;
         writeFields(res.params);
         showStatus(apply ? 'Parameters saved and model reloaded.' : 'Parameters saved for this model.');
         if (onApplied) onApplied(res);
       } catch (err) {
-        showStatus(err.message, true);
+        if (model === activeModel) showStatus(err.message, true);
+      } finally {
+        pendingSave = null;
+        saveBtn.disabled = saveApplyBtn.disabled = !activeModel;
       }
     }
 
@@ -512,6 +517,7 @@
       writeParams: writeFields,
       showStatus,
       isDirty: () => dirty,
+      pendingSave: () => pendingSave,
     };
   }
 

@@ -78,3 +78,34 @@ class OuroTest(unittest.TestCase):
                 torch.testing.assert_close(torch.cat((a, b), 1), full, atol=1e-6, rtol=1e-5)
                 self.assertEqual(state[0], 6)
                 self.assertTrue(all(value[0].shape[2] == 6 for value in state[1].values()))
+
+
+@torch.inference_mode()
+def test_trained_ouro_feedback_preserves_depth_and_cache(tmp_path):
+    from safetensors.torch import save_file
+    from littlebit_runtime import latent_models, modes, reference
+    from littlebit_runtime.web import Engine
+
+    torch.manual_seed(532)
+    model = Ouro(CONFIG).eval()
+    root = tmp_path.resolve()
+    path = root / "ouro"
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(CONFIG))
+    save_file(model.state_dict(), path / "model.safetensors")
+    engine = Engine(root, "cpu", 64)
+    try:
+        job = engine.packing.start("reference/ouro", ["loop", "coconut"])
+        assert job["already"] == ["loop"] and job["added"] == ["coconut"]
+        variant = engine.library[job["output"]]
+        assert variant.name == "ouro-loop-coconut"
+        plan = modes.validate_load(variant, {}, False)
+        assert plan.passes == 3 and plan.latent_steps == 1
+        worker = reference.ReferenceEngine(model, latent_models, None, variant.id, plan=plan)
+        scores, state = worker.backend.forward_tokens(model, torch.tensor([[1, 2, 3]]))
+        assert state[0] == 4 and len(state[1]) == 6
+        assert torch.isfinite(scores).all()
+        _, state = worker.backend.forward_tokens(model, torch.tensor([[4]]), state=state)
+        assert state[0] == 5 and len(state[1]) == 6
+    finally:
+        engine.shutdown()

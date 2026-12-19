@@ -79,7 +79,9 @@
         const select = document.createElement('button');
         select.type = 'button'; select.className = 'server-worker-select';
         const id = document.createElement('strong'); id.textContent = model_id;
-        select.append(id, document.createElement('span'));
+        const progress = document.createElement('progress');
+        progress.setAttribute('aria-label', 'Loading ' + model_id + ' into RAM');
+        select.append(id, document.createElement('span'), progress);
         select.onclick = () => { model.value = model_id; showError(''); render(); };
         const unload = document.createElement('button');
         unload.type = 'button'; unload.className = 'server-secondary';
@@ -101,6 +103,12 @@
       select.disabled = changing || !status.models.some(m => m.id === w.model_id);
       const mode = w.inference?.experimental ? w.inference.mode + ' · ' + w.inference.passes + '×' : '';
       const profile = w.effective_options?.optimization;
+      const progress = select.querySelector('progress');
+      progress.hidden = w.model_status !== 'loading';
+      if (w.load_progress?.total) {
+        progress.max = w.load_progress.total;
+        progress.value = w.load_progress.done;
+      } else progress.removeAttribute('value');
       select.children[1].textContent = [label, mode, profile && profile !== 'off' ? profile : '', queued ? `${queued} queued` : '',
         w.rss_bytes != null ? bytes(w.rss_bytes) + ' RAM' : '', w.error].filter(Boolean).join(' · ');
       unload.textContent = w.model_status === 'loading' ? 'Cancel' : 'Unload';

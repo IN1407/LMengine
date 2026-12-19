@@ -1,7 +1,6 @@
 """Exercise reference sampling, tokenizer streaming and HTTP transport."""
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from types import SimpleNamespace
 import json
 import threading
 import unittest
@@ -38,6 +37,23 @@ class Tokenizer:
 
 
 class ReferenceTest(unittest.TestCase):
+    def test_no_output_cap_past_default_context_and_reply_size(self):
+        class LongPrompt(Tokenizer):
+            def encode(self, text, add_special_tokens=True):
+                return [1] * 4200
+
+        class LongReply(ReferenceEngine):
+            def generate(self, ids, *, max_tokens, **kwargs):
+                yield from ([2] * 600 + [0])[:max_tokens]
+
+        engine = LongReply(None, None, LongPrompt(), "test", ctx=8192)
+        request = {"messages": [{"role": "user", "content": "hello"}], "overflow_policy": "truncate"}
+        for cap, expected, reason in ((-1, 601, "stop"), (512, 512, "length")):
+            final = list(engine.reply(dict(request, max_tokens=cap)))[-1]
+            self.assertEqual(final["usage"]["prompt_tokens"], 4200)
+            self.assertEqual(final["usage"]["completion_tokens"], expected)
+            self.assertEqual(final["choices"][0]["finish_reason"], reason)
+
     def test_chat_template_returns_token_ids_with_current_transformers(self):
         from tokenizers import Tokenizer as NativeTokenizer
         from tokenizers.models import WordLevel

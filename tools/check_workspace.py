@@ -46,6 +46,8 @@ def check(page, url, source, store, screenshots):
     page.set_default_timeout(15000)
     page.goto(url)
     expect(page.locator("#folders-open")).to_be_visible()
+    page.click("#mode-loop")
+    expect(page.locator("#create-variant")).to_be_disabled()
     page.click("#folders-open")
     expect(page.locator("#folders-add")).to_be_enabled()
     page.fill("#folder-path", str(source))
@@ -56,13 +58,35 @@ def check(page, url, source, store, screenshots):
     expect(page.locator("#mode-loop")).to_be_enabled()
     model = page.input_value("#models")
     assert model.startswith("gguf/@")
-    expect(page.locator("#mode-off")).to_have_attribute("aria-pressed", "true")
-    for mode in ("loop", "coconut", "both"):
-        page.click("#mode-" + mode)
-        expect(page.locator("#mode-" + mode)).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#mode-loop")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#create-variant")).to_be_enabled()
+    page.click("#mode-coconut")
+    page.click("#mode-littlebit")
+    expect(page.locator("#quick-note")).to_contain_text("-loop-coconut-littlebit")
+    if screenshots:
+        page.screenshot(path=screenshots / "builder.png")
+    page.click("#mode-littlebit")
+    page.click("#mode-coconut")
+    def create(*features):
+        for feature in features:
+            page.click("#mode-" + feature)
+        if len(features) == 3 and screenshots:
+            expect(page.locator("#create-variant")).to_be_enabled()
+            page.screenshot(path=screenshots / "selection.png")
+        page.click("#create-variant")
+        page.wait_for_function("id => document.querySelector('#models').value !== id", arg=create.last, timeout=180000)
+        create.last = page.input_value("#models")
+        return create.last
+
+    create.last = model
+    loop = create()
+    combined = create("coconut", "loop")
+    expect(page.locator("#notice")).to_contain_text("Loop already")
+    expect(page.locator("#notice")).to_contain_text("Coconut")
     page.reload()
-    expect(page.locator("#mode-both")).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#models")).to_have_value(combined)
     expect(page.locator("#quick-profile")).to_be_disabled()
+    expect(page.locator("#quick-note")).to_contain_text("Loop")
     if screenshots:
         page.screenshot(path=screenshots / "desktop.png")
     for width, height in ((320, 568), (390, 844), (768, 1024), (1000, 645)):
@@ -73,8 +97,9 @@ def check(page, url, source, store, screenshots):
         )
         for selector in [
             "#send",
-            "#mode-both",
-            "#quick-littlebit",
+            "#mode-coconut",
+            "#mode-littlebit",
+            "#create-variant",
             "#quick-profile",
             "#models",
             "#folders-open",
@@ -91,7 +116,8 @@ def check(page, url, source, store, screenshots):
     page.set_viewport_size({"width": 1320, "height": 880})
     page.click("#params-open")
     params = page.locator("#chat-params-mount")
-    expect(params.locator("[data-param-key=inference_mode]")).to_have_value("both")
+    for key in ("inference_mode", "loop_passes", "latent_steps", "optimization"):
+        expect(params.locator(f"[data-param-key={key}]")).to_have_count(0)
     params.locator("[data-param-key=max_tokens]").fill("6")
     params.locator("[data-param-key=temperature]").fill("0")
     params.get_by_role("button", name="Save parameters", exact=True).click()
@@ -106,18 +132,31 @@ def check(page, url, source, store, screenshots):
     page.locator(".raw-button").last.click()
     expect(page.locator("#raw-note")).to_contain_text("continuous latent")
     page.click("#raw-close")
-    page.click("#mode-off")
+    expect(page.locator("#eject-model")).to_be_enabled()
+    page.click("#eject-model")
+    expect(page.locator("#chat-worker")).to_be_hidden()
+    expect(page.locator("#runtime-status")).to_have_text("On demand")
+    expect(page.locator("#models")).to_have_value(combined)
+    expect(page.locator(".raw-button").last).to_be_visible()
+    page.select_option("#models", model)
     expect(page.locator("#quick-profile")).to_be_enabled()
     page.select_option("#quick-profile", "repeat")
     expect(page.locator("#quick-profile")).to_have_value("repeat")
-    expect(page.locator("#mode-loop")).to_be_disabled()
     page.select_option("#quick-profile", "off")
-    expect(page.locator("#mode-loop")).to_be_enabled()
-    page.click("#quick-littlebit")
-    expect(page.locator("#littlebit-label")).to_contain_text("✓", timeout=150000)
-    packed = page.input_value("#models")
+    expect(page.locator("#quick-profile")).to_have_value("off")
+    create.last = model
+    packed = create("littlebit")
     assert packed.startswith("gguf/LittleBit/") and packed != model, packed
     assert (store / packed.removeprefix("gguf/")).is_file()
+    all_three = create("littlebit", "loop", "coconut")
+    expect(page.locator("#models option:checked")).to_contain_text("-loop-coconut-littlebit")
+    page.click("#mode-littlebit")
+    expect(page.locator("#quick-note")).to_contain_text("already")
+    page.click("#create-variant")
+    expect(page.locator("#notice")).to_contain_text("already")
+    assert page.input_value("#models") == all_three
+    if screenshots:
+        page.screenshot(path=screenshots / "all-three.png")
     page.click("#server-open")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -125,10 +164,11 @@ def check(page, url, source, store, screenshots):
     page.fill("#server-port", str(port))
     page.click("#server-start")
     expect(page.locator("#server-state")).to_have_text("Running")
-    workers = [(model, "loop"), (packed, "coconut")]
+    workers = [(loop, "loop"), (all_three, "both")]
     for ident, mode in workers:
         page.select_option("#server-model", ident)
-        page.locator("#server-params-mount [data-param-key=inference_mode]").select_option(mode)
+        for key in ("inference_mode", "loop_passes", "latent_steps"):
+            expect(page.locator(f"#server-params-mount [data-param-key={key}]")).to_have_count(0)
         page.click("#server-load")
         expect(page.locator("#server-model-state")).to_have_text("Ready", timeout=60000)
     assert page.locator("#server-workers > *").count() == 2

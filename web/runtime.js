@@ -2,12 +2,15 @@
 // app.js owns the conversation, inventory and polling lifecycle.
 (() => {
   "use strict";
-  const modes = ["off", "loop", "coconut", "both"];
+  const features = ["loop", "coconut", "littlebit"];
+  const names = {loop:"Loop", coconut:"Coconut", littlebit:"LittleBit"};
+  const labels = list => list.map(k => names[k]).join(" + ");
+  const chosen = new Set();
+  let previewKey = "", preview = null, timer;
   const hints = {
-    off: "Use the model’s ordinary decoder.",
     loop: "Repeat the decoder at each token position with a separate cache for each pass.",
     coconut: "Feed the last hidden state back at the next position before generating text.",
-    both: "Repeat each pass, including the continuous latent positions.",
+    littlebit: "Pack supported weights into scaled binary factors. This can reduce answer quality.",
   };
   const profiles = {
     off: "Use the backend defaults.",
@@ -146,25 +149,54 @@
       updateControls();
     }
   }
-  for (const mode of modes) {
-    $("mode-" + mode).onclick = () => saveChoice("inference_mode", mode);
+  for (const key of features) {
+    const button = $("mode-" + key);
+    button.title = hints[key];
+    button.onclick = () => {
+      if (!chosen.delete(key)) chosen.add(key);
+      notice("");
+      updateControls();
+    };
   }
   $("quick-profile").onchange = event => saveChoice("optimization", event.target.value);
 
-  $("quick-littlebit").onclick = async () => {
-    if (starting || owner) return;
-    starting = true;
+  function checkSelection(model, selection) {
+    const key = JSON.stringify([model?.id, selection, model?.available, model?.features, inventory.unreachable, inventory.packing?.job_id, inventory.packing?.status]);
+    if (key === previewKey) return;
+    clearTimeout(timer);
+    previewKey = key;
+    preview = null;
+    if (!model || !selection.length || inventory.packing?.status === "running") return;
+    timer = setTimeout(async () => {
+      try {
+        const result = await call("/api/variants", {action:"preview", model:model.id, features:selection});
+        if (previewKey === key) preview = result;
+      } catch (error) {
+        if (previewKey === key) preview = {error:error.message};
+      }
+      updateControls();
+    }, 100);
+  }
+
+  $("create-variant").onclick = async () => {
+    if (starting || owner || !preview || preview.error) return;
     const chat = current();
     const model = chat.model;
+    const selection = features.filter(k => chosen.has(k));
+    starting = true;
     notice("");
     updateControls();
     try {
-      const job = await call("/api/littlebit", {model});
-      owner = {model, chat:chat.id};
-      if (job.status === "done" && model === job.output) notice("This model already uses LittleBit.");
+      const job = await call("/api/variants", {model, features:selection});
+      owner = {model, chat:chat.id, selection, id:job.job_id};
+      chosen.clear();
+      if (job.status === "done" && inventory.models.some(m => m.id === job.output)) {
+        renderJob(job, current());
+      }
       await refreshLibrary();
     } catch (error) {
       owner = null;
+      previewKey = "";
       notice(error.message);
     } finally {
       starting = false;
@@ -174,7 +206,7 @@
 
   $("packing-cancel").onclick = async () => {
     try {
-      await call("/api/littlebit", {action:"cancel"});
+      await call("/api/variants", {action:"cancel", job_id:inventory.packing?.job_id});
       await refreshLibrary();
     } catch (error) { notice(error.message); }
   };
@@ -192,68 +224,97 @@
       } else {
         progress.removeAttribute("value");
       }
-    } else if (owner && job && job.model === owner.model) {
+    } else if (owner && job && job.job_id !== owner.id && !starting) {
+      owner = null;
+      notice("The conversion list changed. Check the model menu for your variant.");
+    } else if (owner && job && job.job_id === owner.id) {
       const original = owner;
       owner = null;
-      if (job.status === "error") notice(job.error);
-      if (job.status === "cancelled") notice("LittleBit conversion cancelled.");
-      if (job.status === "done" && job.output !== original.model) {
-        if (chat.model === original.model && chat.id === original.chat && !running.has(chat.id)) {
-          selectModel(job.output);
-          notice("Selected the packed copy. The original model is still available.");
-        } else {
-          notice("LittleBit copy ready in the model menu.");
-        }
+      if (job.status !== "done") {
+        for (const key of original.selection) chosen.add(key);
+        notice(job.error || "Conversion cancelled. The original model is unchanged.");
+        return;
       }
+      const messages = [];
+      if (job.already.length) messages.push(labels(job.already) + " already present.");
+      if (job.output !== original.model) {
+        const auto = chat.model === original.model && chat.id === original.chat && !running.has(chat.id);
+        if (!inventory.models.some(m => m.id === job.output)) {
+          notice("Could not find the new variant. Refresh the model library.");
+          return;
+        }
+        if (!job.reused) {
+          settingsReady = params.refreshSettings().then(() => {
+            syncParamsDialogModel(); syncSystemPromptUI(); updateControls();
+          }).catch(() => notice("Could not refresh the new model’s settings. Reload the workspace."));
+        }
+        if (auto) selectModel(job.output);
+        if (job.reused) messages.push(auto ? "Selected existing variant." : "Variant already in the model menu.");
+        else messages.push("Added " + labels(job.added) + "." + (auto ? " New model selected." : " Ready in the model menu."));
+      }
+      notice(messages.join(" "));
     }
-    return working;
   }
 
   function render(model, chat, info, busy) {
     const settings = params.getModelParams("chat", chat.model);
-    const mode = settings.inference_mode || "off";
+    const mode = model?.variant_mode || "off";
     const profile = settings.optimization || "off";
-    const disabled = busy || saving || !model || info.unreachable;
-    const allowed = model?.modes || ["off"];
-    const pick = model?.packing;
-    const conflict = chat.use_ssd || profile !== "off";
-    for (const value of modes) {
-      const button = $("mode-" + value);
-      button.setAttribute("aria-pressed", String(mode === value));
-      button.disabled = Boolean(disabled || (value !== "off" && (conflict || !allowed.includes(value))));
-      button.title = value !== "off" && !allowed.includes(value) ? model?.mode_reason || "Choose a compatible decoder" :
-        value !== "off" && conflict ? "Switch off SSD and optimization first." : hints[value];
+    const disabled = busy || saving || starting || !model || info.unreachable;
+    const working = info.packing?.status === "running";
+    const present = model?.features || [];
+    const selection = features.filter(k => chosen.has(k));
+    for (const key of features) {
+      const button = $("mode-" + key);
+      button.setAttribute("aria-pressed", String(chosen.has(key)));
+      button.setAttribute("aria-label", names[key] + (present.includes(key) ? ", already present" : ""));
+      button.classList.toggle("installed", present.includes(key));
+      button.title = (present.includes(key) ? names[key] + " already present. " : "") + hints[key];
+      button.disabled = Boolean(starting || working);
     }
     const select = $("quick-profile");
     const basin = $("opt-basinkv");
     basin.hidden = basin.disabled = !model?.optimizations?.includes("basinkv");
     select.value = profile;
     select.disabled = Boolean(disabled || (profile === "off" && (mode !== "off" || chat.use_ssd || !(model?.optimizations?.length > 1))));
-    select.title = select.disabled ? "Use a native GGUF with inference mode and SSD off." : profiles[profile];
-    const packed = pick?.action === "use";
-    const button = $("quick-littlebit");
-    button.disabled = Boolean(disabled || starting || !pick || pick.action === "unavailable" || info.packing?.status === "running" || packed);
-    button.title = pick?.reason || "Select a model to pack.";
-    $("littlebit-label").textContent = packed ? "LittleBit ✓" : pick?.action === "export" ? "Export LittleBit" : "LittleBit";
+    select.title = select.disabled ? "Choose a GGUF without Loop or Coconut and turn off SSD offload." : profiles[profile];
+
+    checkSelection(model, selection);
+    const create = $("create-variant");
+    create.disabled = Boolean(disabled || owner || working || !preview || preview.error);
+    create.textContent = working ? "Creating…" : preview?.reused ?
+      (preview.output === model?.id ? "Already added" : "Select existing") : "Create model";
     const note = $("quick-note");
     const lines = [];
-    if (mode !== "off") {
-      const passes = mode === "coconut" ? 1 : settings.loop_passes || 2;
-      const steps = mode === "loop" ? 0 : settings.latent_steps || 1;
-      lines.push("Untrained mode · " + passes + (passes === 1 ? " pass" : " passes") +
-        " · " + steps + (steps === 1 ? " latent position" : " latent positions") + ". Replies may repeat or be blank.");
-    } else if (profile !== "off") {
-      lines.push(profiles[profile]);
-    } else if (model?.mode_reason && model?.available) {
-      lines.push(model.mode_reason);
+    if (selection.length && model) {
+      const existing = selection.filter(k => present.includes(k));
+      if (existing.length) lines.push(labels(existing) + " already present.");
+      if (preview?.error) lines.push(preview.error);
+      else if (preview?.added?.length) {
+        const name = model.base_name + "-" + preview.features.join("-");
+        lines.push(preview.reused ? name + " is already available." :
+          "Add " + labels(preview.added) + " to create " + name + ".");
+        if (preview.estimated_bytes) lines.push("About " + bytes(preview.estimated_bytes) + " extra.");
+        else if (!preview.reused) lines.push("Uses shared weights.");
+        if (preview.estimated_bytes && preview.added.includes("littlebit")) {
+          lines.push(model.packing.reason);
+        }
+      } else if (!preview) lines.push("Checking compatibility…");
+    } else if (present.length) {
+      if (mode === "off") lines.push(labels(present) + " active.");
+      else if (model.littlebit) lines.push("LittleBit active.");
     }
-    if (packed && pick.experimental) lines.push("Untrained LittleBit copy. Quality may be lower.");
-    else if (pick?.action === "initialize") lines.push("LittleBit creates a separate untrained copy.");
-    else if (pick?.action === "export") lines.push("Export preserves this checkpoint’s LittleBit factors.");
-    if (model && !lines.length) lines.push("Changes apply on the next reply. Set pass and step counts in Parameters.");
-    note.textContent = lines.join(" ");
-    note.hidden = !lines.length;
-    note.classList.toggle("is-experimental", mode !== "off" || (packed && pick.experimental));
+    else if (profile !== "off") lines.push(profiles[profile]);
+    else if (!working) lines.push("Choose features to create a separate model. The original stays available.");
+    if (mode !== "off") {
+      if (mode !== "coconut") lines.push("Loop · " + (model?.trained_passes || 2) + " passes.");
+      if (mode !== "loop") lines.push("Coconut · 1 latent step.");
+    }
+    const risky = mode !== "off" || (model?.littlebit && model?.packing?.experimental) ||
+      preview?.added?.length || working;
+    if (risky && !preview?.error) lines.push("Untrained variants can give incorrect or repetitive replies.");
+    note.textContent = lines.join("  ");
+    note.classList.toggle("is-experimental", Boolean(risky || preview?.error));
     renderJob(info.packing, chat);
   }
 

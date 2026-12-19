@@ -69,6 +69,15 @@ GENERATION_KEYS = frozenset({
 })
 
 ALL_PARAM_KEYS = LOAD_KEYS | GENERATION_KEYS
+VARIANT_KEYS = frozenset({"inference_mode", "loop_passes", "latent_steps"})
+
+
+def editor_params(params, *, preset=False):
+    """Ignore legacy feature overrides without losing unrelated saved settings."""
+    if not isinstance(params, dict):
+        raise ValueError("Expected a parameter object")
+    return {key: val for key, val in params.items()
+            if key not in VARIANT_KEYS and not (preset and key == "optimization")}
 
 DEFAULT_PARAMS = {
     "overflow_policy": "error",
@@ -604,7 +613,7 @@ class SettingsStore:
                 for model_id, cfg in section.items():
                     if isinstance(model_id, str) and isinstance(cfg, dict):
                         try:
-                            data[bucket][model_id] = compact_params(cfg)
+                            data[bucket][model_id] = compact_params(editor_params(cfg))
                         except ValueError:
                             continue
         presets = raw.get("presets") or {}
@@ -614,7 +623,7 @@ class SettingsStore:
                     continue
                 try:
                     name = validate_preset_name(entry.get("name", preset_id))
-                    params = compact_params(entry.get("params") or {})
+                    params = compact_params(editor_params(entry.get("params") or {}, preset=True))
                 except ValueError:
                     continue
                 data["presets"][preset_id] = {
@@ -661,11 +670,26 @@ class SettingsStore:
         with self._lock:
             return dict(self._data[bucket].get(model_id, {}))
 
+    def inherit_generation(self, source_id, output_id):
+        """Initialize each scope independently, without carrying hardware or mode overrides."""
+        with self._lock:
+            changed = False
+            for name in ("chat_models", "server_models"):
+                bucket = self._data[name]
+                if output_id in bucket:
+                    continue
+                cfg = {k: v for k, v in bucket.get(source_id, {}).items() if k in GENERATION_KEYS}
+                if cfg:
+                    bucket[output_id] = cfg
+                    changed = True
+            if changed:
+                self._save()
+
     def set_model_params(self, scope: str, model_id: str, params: dict, *, replace: bool = False) -> dict:
         if not isinstance(model_id, str) or not model_id:
             raise ValueError("model must be a non-empty string")
         bucket = self._bucket_name(scope)
-        validated = validate_params(params, allow_none=True)
+        validated = validate_params(editor_params(params), allow_none=True)
         with self._lock:
             current = {} if replace else dict(self._data[bucket].get(model_id, {}))
             for key, value in validated.items():
@@ -685,7 +709,7 @@ class SettingsStore:
 
     def save_preset(self, name: str, params: dict, *, preset_id: str | None = None) -> dict:
         clean_name = validate_preset_name(name)
-        clean_params = compact_params(params)
+        clean_params = compact_params(editor_params(params, preset=True))
         with self._lock:
             target_id = preset_id if preset_id and preset_id in self._data["presets"] else None
             if target_id is None:
@@ -730,4 +754,8 @@ class SettingsStore:
             preset = self._data["presets"].get(preset_id)
             if preset is None:
                 raise KeyError(f"Unknown preset: {preset_id}")
-            return self.set_model_params(scope, model_id, preset["params"], replace=True)
+            params = dict(preset["params"])
+            previous = self.get_model_params(scope, model_id)
+            if "optimization" in previous:
+                params["optimization"] = previous["optimization"]
+            return self.set_model_params(scope, model_id, params, replace=True)

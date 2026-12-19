@@ -28,6 +28,7 @@
 .param-group summary:hover { background:#162d47 }
 .params-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:12px; padding:14px }
 .param-field { display:flex; flex-direction:column; gap:5px }
+.param-field[hidden], .param-group[hidden] { display:none }
 .param-field.param-wide { grid-column:1 / -1 }
 .param-label { font-size:12px; font-weight:600; color:#b8cee4 }
 .param-field input, .param-field select, .param-field textarea { width:100%; box-sizing:border-box; padding:8px 9px; border:1px solid #354f69; border-radius:7px; background:#071320; color:#e6f2ff; font:inherit; font-size:13px }

@@ -1,5 +1,8 @@
 # Runtime acceptance checks
 
+For the current top-bar builder, see [saved model variants](variant-validation.md).
+The older measurements below use “Both” for Loop and Coconut selected together.
+
 Keep ordinary generation identical with the new switches off. Every experimental
 mode must change the actual forward pass, report its settings and use fresh
 request-local caches. Loop shares weights across passes at the same positions.
@@ -124,12 +127,22 @@ load options, including attempts to override a pinned worker's inference mode.
 | --- | --- |
 | `GET /api/folders` | Return the primary and additional folders, counts and availability |
 | `POST /api/folders` | Supply `{"action":"add","path":"~/Models"}` or use `remove` with a saved path |
-| `GET /api/models` | Check model IDs, mode availability, packing actions, optimization profiles, worker status and queue |
+| `GET /api/models` | Check model IDs, existing features, chat formatting, packing actions, optimization profiles, worker status and queue |
+| `GET /api/chat/runtime` | Check chat workers and queue without scanning the library. MLX reports completed and total weight bytes in `load_progress` during loading |
+| `POST /api/chat/eject` | Supply `{"model":"gguf/example.gguf"}` to release the idle primary chat worker. Active requests and changed model IDs return HTTP 409 |
+| `POST /api/variants` | Supply `{"model":"gguf/example.gguf","features":["loop","coconut","littlebit"]}` to create or reuse a variant. Include `"action":"preview"` to check compatibility and see which features are present first |
 | `POST /api/littlebit` | Supply `{"model":"gguf/example.gguf"}` to start or reuse an export, or `{"action":"cancel"}` to cancel |
 | `GET /api/littlebit` | Read progress and the resulting model ID or an error |
 | `POST /v1/chat/completions` | On the workspace port, supply optional `inference_mode`, `loop_passes`, `latent_steps` and `optimization` alongside text chat fields |
 
-The mode defaults to `off`. Other values are `loop`, `coconut` and `both`.
+Saved variants determine the active features in Chat and Local server. The
+workspace API still accepts per-request mode overrides for ordinary base
+models. The default is `off`. Other values are `loop`, `coconut` and `both`.
+Use `chat_template_kwargs` for the boolean `enable_thinking` and
+`preserve_thinking` options or a string `reasoning_effort` when the model
+supports them. The worker supplies active feature values to templates that
+reference them. It uses the same settings to count and generate tokens.
+
 Optimization defaults to `off`. Use `repeat`, `prefill`, `memory` or, on a
 compatible external CUDA setup, `basinkv`. A profile requires ordinary GGUF
 inference with SSD offload disabled. The native prompt-cache cap is 1/32 of

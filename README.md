@@ -16,10 +16,11 @@ components retain their own licenses, including Samsung LittleBit's
 ## Features
 
 - Streaming chat with saved conversations, rename/delete controls, and model switching during a conversation.
+- Basic Markdown for bold, italic, headings, lists, quotes, links and code, with copy buttons on fenced code blocks. Model thinking appears in separate expandable blocks.
 - Sidebar token counts, generation speed, allocated model-weight memory, and inference-process RAM readings.
 - Hugging Face search, quantization/file choices, grouped split shards, progress, cancel, and resumable downloads.
-- Add local model folders and switch between **Off**, **Loop**, **Coconut**, and **Both** above the message box.
-- One-click LittleBit export or experimental initialization, with progress, cancellation and separate output files.
+- Choose a model from a local folder and save any supported combination of **Loop**, **Coconut** and **LittleBit** in the top bar.
+- Preview existing features, estimated storage and compatibility. Cancel weight conversion or reuse a completed variant.
 - Two models on one local API port, independent streams in separate chats, and a live request queue.
 - Optional Rust inference workers, model discovery, scheduling and settings translation.
 - Opt-in GGUF profiles for verified n-gram drafting, prefill tuning and Q8 KV caching.
@@ -166,14 +167,15 @@ llama.cpp kernels through a narrow C++ bridge. PyTorch and MLX keep their native
 tensor operators. Ordinary inference remains available without Rust.
 
 For a compatibility run, start with `LMENGINE_DISABLE_RUST=1 ./bin/lmengine web`. This selects the
-Python policies and disables experimental GGUF modes. Set the mode to **Off**
-on any model previously saved with those modes. See [runtime validation](docs/runtime-validation.md).
+Python policies and disables GGUF Loop and Coconut. Select the original model
+for this run. See [runtime validation](docs/runtime-validation.md).
 
 ## Use a local folder
 
 1. Click **Folders**, paste a full path such as `~/Models` or `/Volumes/SSD/Models`, then click **Add folder**.
 2. Choose a model if several are found. You can also choose a single checkpoint directory.
-3. Pick an inference mode above the message box, or select **LittleBit** to make a separate GGUF. Send a message to load your selection.
+3. In the top bar, select **Loop**, **Coconut**, **LittleBit** or any combination. You can choose the features before choosing the model.
+4. Review the proposed name and any compatibility warning. Click **Create model**. Send a message to run the selected result, or choose it later in Chat or **Local server**.
 
 Additional folders are read-only sources. The primary model directory stores
 the folder list in `.lmengine-folders.json`, settings, downloads and packed copies.
@@ -182,32 +184,50 @@ drive can be removed while offline. Re-adding the same folder keeps its saved
 model settings. Scans skip hidden directories and external symlinks. Checkpoints
 that require custom Coconut code are disabled in added folders.
 
+### Loading and ejecting a model
+
+Send a message to load a model into memory. The bar under the selector tracks
+weight bytes as MLX loads them. Other backends show an activity bar while
+starting. Use **Stop** to cancel a load or reply. When the chat worker is idle,
+click **Eject** next to its name to release its memory. Your chat, settings and
+model files stay in place. The next message loads the selected model again.
+Models loaded separately in **Local server** have their own **Unload** buttons.
+
 ### Inference modes
 
-| Button | What runs | Defaults |
+The model menu keeps the original. A check mark means the model already has that feature.
+For example, choose `Orchid-loop`, then press **Loop** and **Coconut**. The preview
+identifies Loop as present. **Create model** adds only Coconut and selects
+`Orchid-loop-coconut` if that chat is still idle and selected. Add **LittleBit** for
+`Orchid-loop-coconut-littlebit`. Order of selection makes no difference. Repeating
+a combination reuses the result. Selecting only present features makes no new files.
+
+| Feature | What runs | Default |
 | --- | --- | --- |
-| Off | Ordinary generation using the selected model's own backend | One normal forward pass |
-| Loop | Reuse the decoder weights at the same positions, with independent KV state for each pass | Two passes per position |
-| Coconut | Feed the final prompt hidden state into the decoder at the next position before sampling | One extra latent position |
-| Both | Apply Loop to the prompt, latent positions and generated text | Two passes and one extra latent position |
+| Loop | Run the same decoder at each token position with an independent cache per pass | Two passes |
+| Coconut | Feed the last prompt hidden state into the next position before sampling | One continuous step |
+| LittleBit | Replace selected linear projections with scaled binary factors | Two terms per converted projection |
 
-Loop, Coconut and Both are **untrained experiments** on ordinary weights. A
-model can repeat punctuation, emit spaces or stop immediately. They use more
-compute. Each pass needs its own KV cache, and each latent step consumes one
-position in the context. Turn the mode **Off** for normal replies. The Raw view
-shows the generated token IDs. Latent positions have no printable token IDs.
+With Loop and Coconut together, every latent step also runs through each pass.
+The **Raw** view shows sampled token IDs. Latent positions consume context
+but have no text token ID. Each pass needs extra memory for its own cache.
+The selected variant determines which features run. Ouro retains its trained
+depth. To switch back, select the original. The Parameters editor and presets
+ignore legacy mode, pass and step overrides. A new variant inherits the source
+model's saved system prompt, sampling and generation settings separately for
+Chat and **Local server**. Hardware and optimization settings stay local to
+each model. Reusing a variant keeps its existing settings.
 
-Supported experimental decoders are Llama, Qwen2, Qwen3 and GPT-2 on compatible
-GGUF, Transformers and MLX workers. Model-specific research and trained Coconut
-adapters keep their native behavior. These experiments require SSD offload and
-optimization profiles to be off. GGUF uses the default F16 KV cache without
-context shifting. MLX uses full-precision KV state. **Parameters** adjusts
-Loop passes (2–8) and Coconut steps (1–16). Chat and **Local server** save
-separate per-model settings. An external client cannot reconfigure a loaded worker.
+**Answer quality is experimental.** Ordinary checkpoints received no feedback
+training. Replies can be wrong, repetitive or empty. See the [adapter matrix,
+measurements and known failures](docs/variant-validation.md) before relying on
+the output. The preview explains unsupported selections. Loop and Coconut
+require SSD offload and optimization profiles off. GGUF requires the Rust
+worker, F16 KV cache and no context shifting. MLX uses full-precision KV state.
 
 ### Optimize a GGUF
 
-Choose **Off** for inference mode, turn off SSD offload, then use **Optimize**.
+Select a GGUF without Loop or Coconut, turn off SSD offload, then use **Optimize**.
 All profiles start off. These are optional techniques adapted from the
 [Betelgeuse documentation](https://github.com/Betelgeuse-AI/Betelgeuse).
 
@@ -271,8 +291,16 @@ reject system roles report an error rather than dropping the instructions (while
 when a template lacks a dedicated system role). MCPilot retains its trained JSON
 message protocol, including the system message.
 
-Normal chat hides turn markers and separates thinking/reasoning blocks. Each new
-assistant reply has a **Raw** button showing the complete token-decoded prompt
+Loop, Coconut and LittleBit normally operate on hidden states or weights and
+need no extra prompt text. If a template uses `enable_loop`, `loop_passes`,
+`enable_coconut`, `latent_steps` or `enable_littlebit`, LMengine supplies the
+active feature values during rendering. The source template stays unchanged.
+Token counting and generation use the same template options.
+
+Chat remembers each reply's formatting when you switch models. It hides known
+turn markers, renders Markdown and puts model-provided reasoning in expandable
+**Thinking** blocks. The thinking toggle appears for templates that support it.
+Each new assistant reply has a **Raw** button showing the complete token-decoded prompt
 and sampled response, including special and stopping tokens. Raw traces are
 saved with chat history in browser storage. They become available when
 generation finishes; older or interrupted replies may have no trace. MCPilot's
@@ -286,11 +314,10 @@ Native GGUF workers need the included `server-raw.patch` and a rebuilt
 Click **Parameters** in the chat topbar (or configure a model inside **Local
 server**) to set per-model overrides saved in `models/.lmengine-settings.json`:
 
-- **Inference** settings include `inference_mode`, `loop_passes`, `latent_steps` and `optimization`.
 - **Context & token limits**: `context_length` (shows native model context
   alongside active context), `max_input_tokens`, `overflow_policy` (`error` vs
   rolling `truncate` preserving system prompts and the latest message),
-  `max_tokens` (`-1` for unlimited), `n_keep`, and `enable_thinking`.
+  `max_tokens` (`-1` removes the separate output cap), `n_keep`, and `enable_thinking`.
 - **Sampling & penalties**: `temperature`, `top_p`, `top_k`, `min_p`,
   `typical_p`, `seed`, `stop`, `repeat_penalty`, `repeat_last_n`,
   `presence_penalty`, `frequency_penalty`, DRY, XTC, and Mirostat.
@@ -366,21 +393,23 @@ use separate weights and KV caches.
 
 ## LittleBit and native tools
 
-Choose **LittleBit** beside the inference modes to create a separate GGUF in
-the primary library's `LittleBit/` subdirectory. The action depends on the source.
+**LittleBit** detects existing factors and skips repeated conversion. On ordinary
+weights, the offline worker initializes two low-rank binary terms per selected
+projection. The second fits the residual. No fine-tuning occurs.
 
-- **Export LittleBit** preserves a supported checkpoint's existing trained factors.
-- **LittleBit** on a single Llama, Qwen2 or Qwen3 GGUF or dense Hugging Face
-  safetensors checkpoint initializes two scaled binary low-rank terms per
-  supported projection. The second approximates the residual. The result is
-  **untrained** and can lose substantial quality. This action does no fine-tuning.
-- **LittleBit ✓** means the selected GGUF already contains packed factors.
+- A compatible single GGUF or dense Llama, Qwen2 or Qwen3 safetensors checkpoint
+  produces a separate GGUF under `LittleBit/`. At eight layers or more the worker
+  packs only the middle eighth of feed-forward up projections, rounded up.
+  Smaller graphs use the supported attention and feed-forward projections.
+- Supported MLX and other Transformers safetensors models use a separate file
+  of packed projections. Qwen4 uses shared experts only. Keep the original
+  checkpoint available for the other weights.
+- The primary library stores recipes and packed overlays in `.lmengine-variants/`.
+  Loop and Coconut share weights. The app checks source identity on each scan
+  and hides dependent recipes if their source disappears or changes.
 
-The offline subprocess uses temporary storage and can be cancelled. A completed
-copy is selected automatically if the original chat and model are still active.
-Repeating the action reuses an intact copy with the same source fingerprint.
-Keep space for staging and the output. Select the original in the model menu
-to switch back. Loop, Coconut and Both work on supported packed GGUFs too.
+The worker shows conversion progress. Keep room for staging and the output.
+**Cancel** stops an unfinished conversion. The app leaves source files intact.
 
 For command-line export of an existing LittleBit checkpoint and tokenizer:
 
@@ -441,8 +470,14 @@ Rust and compatibility commands, CPU and Metal numerical checks, and live
 browser and API tests. Some tests require the corresponding source checkouts,
 builds, optional dependencies and Apple GPU. No weights are bundled.
 
-Chats and drafts are saved in this browser's local storage. By default, web chat
-caps replies at 512 generated tokens unless adjusted in **Parameters** (`max_tokens`).
+Chats and drafts are saved in this browser's local storage. Web chat defaults to
+512 output tokens. Set **Max output tokens** to `-1` to let the model finish
+within the available context. The prompt, thinking and answer share that window.
+For MLX, leaving **Context window** blank with `-1` uses the model's native window
+when known. Memory use grows with the sequence. An explicit **Context window**
+or `--ctx-size` takes precedence. Other backends keep their configured window.
+Local server chooses the window at load time, so a request cannot resize a
+running API model.
 Switching models sends conversation text using the new model's tokenizer and
 template. Sequential chat keeps one worker resident.
 Memory readings describe runtime allocations and process RAM, not GGUF file size.

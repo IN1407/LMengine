@@ -1,29 +1,55 @@
-/* Quick inference choices stay with the composer, including on a narrow layout. */
-.quick-tools { margin:0 0 11px; font-size:12px; color:#adc2db }
-.quick-row, #quick-modes, #quick-littlebit, .quick-profile, .path-row, #packing-job, .folder-entry {
+/* Builder stays visible above the transcript. */
+.quick-tools .model-select { flex:1; max-width:none; min-width:0; height:38px }
+.quick-tools .model-select select { width:100%; text-overflow:ellipsis }
+.quick-tools .model-select svg { flex:none }
+#create-variant { height:38px; padding:0 16px; border-radius:9px; border:1px solid #85d9ff;
+  color:#061426; background:#80d0ff; font-weight:650; white-space:nowrap; font-size:12px }
+#create-variant:disabled { background:#18334c; color:#9abbd6; border-color:#294866; cursor:default }
+#create-variant:enabled:hover { background:#a3dfff }
+#quick-modes button.installed::after { content:" ✓"; color:#74e7c4 }
+#notice { overflow-wrap:anywhere }
+
+.quick-tools { padding:12px clamp(20px,3.5vw,56px) 11px; flex:none; background:#0b1625; border-bottom:1px solid #203148; font-size:12px; color:#adc2db }
+.quick-row, #quick-modes, .quick-profile, .path-row, #packing-job, .folder-entry {
   display:flex; align-items:center; gap:8px;
 }
 .quick-row { flex-wrap:wrap; gap:8px 10px }
 #quick-modes { padding:3px; gap:2px; border-radius:10px; background:#0c1929; border:1px solid #273e58 }
-#quick-modes button, #quick-littlebit, .quick-profile {
+#quick-modes button, .quick-profile {
   font-size:12px; font-weight:550; white-space:nowrap; border:1px solid transparent; border-radius:7px;
   background:none; padding:6px 12px; color:#afc6df; line-height:16px;
 }
 #quick-modes button[aria-pressed="true"] {
   background:#183e66; border-color:#34699c; color:#deefff; box-shadow:0 1px 2px #03081244;
 }
-#quick-modes button:enabled:hover, #quick-littlebit:enabled:hover, .folder-link:hover, .folder-model:hover {
+#quick-modes button:enabled:hover, .folder-link:hover, .folder-model:hover {
   background:#163452; color:white; border-color:#3e7bad;
 }
-#quick-modes button:disabled:not([aria-pressed="true"]), #quick-littlebit:disabled,
+#quick-modes button:disabled:not([aria-pressed="true"]),
 .quick-profile:has(select:disabled), #folders-add:disabled { opacity:.58; cursor:default }
-#quick-littlebit, .quick-profile { padding:7px 11px; background:#101e30; border:1px solid #2a405a; border-radius:9px; color:#cbe4fc }
-#quick-littlebit svg, .folder-entry svg { width:16px; height:16px; color:#71c7ff; flex:none }
-.quick-profile { margin-left:auto; padding:5px 8px 5px 11px; gap:6px; color:#98b2cc }
+.quick-profile { margin-left:auto; padding:5px 8px 5px 11px; gap:6px; color:#98b2cc;
+  background:#101e30; border:1px solid #2a405a; border-radius:9px }
+.folder-entry svg { width:16px; height:16px; color:#71c7ff; flex:none }
 .quick-profile select { font:inherit; background:transparent; color:#deefff; border:0; height:24px; max-width:142px; field-sizing:content }
 .quick-profile option { background:#101e30; color:#e8f2ff }
-#quick-note { margin:7px 2px 0; line-height:1.5; font-size:11.5px; color:#99b1cb }
+#quick-note { margin:7px 2px 0; line-height:1.5; font-size:11.5px; color:#99b1cb; overflow-wrap:anywhere }
 #quick-note.is-experimental { color:#efc085 }
+#chat-worker, .worker-line, #eject-model { display:flex; align-items:center; gap:9px }
+#chat-worker { margin:7px 2px 0; min-height:30px; font-size:12px }
+.worker-info { min-width:0; flex:1 }
+#worker-state { color:#80e3c5; font-weight:600; white-space:nowrap }
+#chat-worker[data-loading="true"] #worker-state { color:#80d0ff }
+#worker-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+#worker-size { margin-left:auto; font-variant-numeric:tabular-nums; color:#c2d9ee; white-space:nowrap }
+#load-progress, .server-worker progress { display:block; margin:5px 0 0; width:100%; height:7px; accent-color:#64c3ff }
+#eject-model { gap:5px; padding:6px 10px; font-size:12px; border:1px solid #385573; border-radius:8px; color:#d2e8ff; background:#15283f }
+#eject-model svg { width:15px; height:15px }
+#eject-model:enabled:hover { background:#213e5e; border-color:#67b8f3 }
+#eject-model:disabled { opacity:.55; cursor:default }
+@media(max-width:530px) {
+  #worker-size { font-size:11px }
+  .worker-line { gap:5px }
+}
 #packing-job { margin-top:9px; padding:9px 12px; border-radius:9px; background:#0e2238; color:#bddcfb }
 #packing-stage { flex:0 1 auto }
 #packing-progress { accent-color:#63baff; min-width:40px; flex:1 1 100px; height:6px }
@@ -54,19 +80,26 @@
 @media (max-width:870px) and (min-width:741px), (max-width:610px) {
   .quick-row { gap:6px }
   #quick-modes button { padding:6px 9px }
-  .quick-profile { margin-left:0 }
+  .quick-profile { margin-left:0; padding-left:8px; padding-right:8px }
   .quick-profile select { max-width:120px }
-  #quick-littlebit, .quick-profile { padding-left:8px; padding-right:8px }
+}
+@media (min-width:741px) and (max-width:930px), (max-width:635px) {
+  #quick-modes { width:100% }
+  #quick-modes button { flex:1; padding:5px 6px }
+}
+@media (max-width:740px) {
+  .quick-tools { padding:10px 12px }
+  .quick-profile > span { display:none }
+  .topbar-actions { flex-shrink:0 }
 }
 @media (max-width:530px) {
   .topbar-actions { max-width:calc(100% - 42px) }
   #chat-title { display:none }
-  .quick-tools { margin-bottom:7px }
-  #quick-modes { width:100% }
-  #quick-modes button { flex:1; padding:5px 6px }
+  #create-variant { padding:0 10px }
+  .quick-tools { padding:9px 12px }
   .quick-profile { margin-left:auto; padding-top:3px; padding-bottom:3px }
-  #quick-littlebit { padding-top:6px; padding-bottom:6px }
-  #quick-note { font-size:11px; margin-top:5px }
+
+  #quick-note { font-size:11px; margin-top:5px; max-height:4.5em; overflow:auto }
   .folders-body { padding:16px }
   .path-row { flex-wrap:wrap }
   #folders-add { width:100% }

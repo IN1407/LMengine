@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import argparse
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
+import itertools
 import json
-from pathlib import Path
 import sys
 import threading
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from littlebit_runtime.web import Engine, Handler
 
 
-def request(port, model, mode, stream, tokens):
+def request(
+    port, model, mode, stream, tokens, prompt="Name one color of the sky.", *, pinned=False, passes=2
+):
     body = {
         "model": model,
         "max_tokens": tokens,
@@ -27,8 +30,13 @@ def request(port, model, mode, stream, tokens):
         "include_raw": True,
         "stream": stream,
         "stream_options": {"include_usage": True},
-        "messages": [{"role": "user", "content": "Name one color of the sky."}],
+        "messages": [{"role": "user", "content": prompt}],
     }
+    if pinned:
+        body.pop("inference_mode")
+        body.pop("loop_passes")
+        body.pop("latent_steps")
+        body["enable_thinking"] = False
     conn = HTTPConnection("127.0.0.1", port, timeout=240)
     try:
         conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
@@ -60,7 +68,7 @@ def request(port, model, mode, stream, tokens):
     if mode != "off":
         assert answer["inference"] == {
             "mode": mode,
-            "passes": 2 if mode in ("loop", "both") else 1,
+            "passes": passes if mode in ("loop", "both") else 1,
             "latent_steps": 1 if mode in ("coconut", "both") else 0,
             "experimental": True,
         }
@@ -75,6 +83,10 @@ def main():
     parser.add_argument("--backend", choices=("cpu", "metal", "cuda"), default="cpu")
     parser.add_argument("--directory", type=Path, default=ROOT / "models")
     parser.add_argument("--modes", nargs="+", default=["both"], choices=("off", "loop", "coconut", "both"))
+    parser.add_argument(
+        "--variants", action="store_true", help="Check saved variants without request mode overrides"
+    )
+    parser.add_argument("--prompt", action="append")
     parser.add_argument("--tokens", type=int, default=8)
     args = parser.parse_args()
     engine = Engine(args.directory, args.backend, 512)
@@ -83,6 +95,59 @@ def main():
         thread = threading.Thread(target=gateway.serve_forever, daemon=True)
         thread.start()
         try:
+            if args.variants:
+                selected = list(args.models)
+                for source in args.models:
+                    for count in (1, 2, 3):
+                        for combo in itertools.combinations(("loop", "coconut", "littlebit"), count):
+                            preview = engine.packing.preview(source, list(combo))
+                            assert preview.get("reused"), f"Missing saved variant for {source} {combo}"
+                            selected.append(preview["output"])
+                for ident in dict.fromkeys(selected):
+                    model = engine.library[ident]
+                    for prompt in args.prompt or ["Name one color of the sky.", "What is two plus two?"]:
+                        mode = model.variant_mode or "off"
+                        passes = model.trained_passes or 2
+                        streamed = request(
+                            gateway.server_port,
+                            ident,
+                            mode,
+                            True,
+                            args.tokens,
+                            prompt,
+                            pinned=True,
+                            passes=passes,
+                        )
+                        single = request(
+                            gateway.server_port,
+                            ident,
+                            mode,
+                            False,
+                            args.tokens,
+                            prompt,
+                            pinned=True,
+                            passes=passes,
+                        )
+                        assert streamed[:3] == single[:3], (streamed[:3], single[:3])
+                        print(
+                            json.dumps(
+                                dict(
+                                    model=model.name,
+                                    features=model.describe()["features"],
+                                    prompt=prompt,
+                                    text=single[0],
+                                    ids=single[1],
+                                    inference=single[2],
+                                    timings=single[3],
+                                    memory=engine.worker_status()["rss_bytes"],
+                                    weights=engine.worker_status()["model_bytes"],
+                                    overlay_bytes=model.overlay.stat().st_size if model.overlay else None,
+                                    file_bytes=model.path.stat().st_size if model.path.is_file() else None,
+                                )
+                            ),
+                            flush=True,
+                        )
+                return
             for model in args.models:
                 for mode in args.modes:
                     stream = request(gateway.server_port, model, mode, True, args.tokens)
