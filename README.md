@@ -572,3 +572,27 @@ weights does not relicense that source.** Downloaded checkpoints also retain
 their own licenses and applicable base-model conditions.
 
 LMengine is independent and is not endorsed by the upstream organizations.
+
+### Feature inspiration and additional acknowledgments
+
+The following projects informed specific features or supply their implementation.
+These credits complement the source and license details in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+| Project or research | Contribution to LMengine |
+| --- | --- |
+| [LM Studio](https://lmstudio.ai/) | Feature inspiration for browsing local models and exposing a local inference server. |
+| [vLLM](https://github.com/vllm-project/vllm/tree/main/vllm/v1/core/sched) | Scheduling design reference for LMengine's request queue and shared model residency. LMengine implements its own scheduler. |
+| [Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse) | Optimization references for verified n-gram drafting and the optional CUDA BasinKV serving recipe. The separate Apple Rust and Metal implementation adapts these ideas to unified memory. Its behavior and performance depend on the backend and workload. |
+| [Coconut](https://arxiv.org/abs/2412.06769) | Research reference for continuous hidden-state feedback. LMengine's Coconut option applies an inference-time adaptation to supported checkpoints. It does not imply that an ordinary checkpoint was trained with Coconut. |
+| [MLX-VLM](https://github.com/Neywa-Labs/mlx-vlm) | Native vision model implementations, image processing and the serving stack used for supported MLX image conversations, including Qwen4. |
+| [Hugging Face Hub](https://github.com/huggingface/huggingface_hub) | Model discovery, repository metadata and checkpoint downloads. Transformers and model tokenizers provide model-specific chat formatting. |
+| [pypdf](https://github.com/py-pdf/pypdf) | Text extraction from PDF attachments. Image attachments are passed to a compatible vision model without OCR. |
+| [PyO3](https://github.com/PyO3/pyo3) and [Serde](https://github.com/serde-rs/serde) | Python bindings and structured data handling for the Rust runtime and separate Apple worker. |
+
+Loop also draws on recurrent-depth model designs, including the
+[Ouro reference checkpoint](https://huggingface.co/ByteDance/Ouro-1.4B).
+The ordinary-model Loop option repeats a supported decoder with separate
+per-pass caches. It does not confer the training of a recurrent checkpoint.
+The research adapters and their authors are credited individually in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
