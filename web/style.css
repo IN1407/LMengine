@@ -294,3 +294,14 @@ dialog input { background: #0a1523; color: #e6f2ff; border-color: #3b5570 }
 .thinking-block summary { padding:10px 13px; font-weight:600; color:#b9d8f2 }
 .thinking-block[open] summary { border-bottom:1px solid #243c53 }
 .thinking-block .reason-body { padding:13px; margin:0; max-height:55vh; overflow:auto }
+
+#attach { flex:0 0 34px; width:34px; height:34px; border:1px solid #34516d; border-radius:9px; background:#182e43; color:#deefff; font-size:26px; line-height:1; cursor:pointer }
+#attach:hover, #attach:focus-visible { background:#244560; outline:2px solid #53b9fa }
+#composer.drag-over { border-color:#53b9fa; background:#17334a; box-shadow:0 0 0 3px #43a9f54a }
+.attachment-list { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; max-width:100% }
+.attachment-list[hidden] { display:none }
+.attachment { display:flex; align-items:center; gap:8px; max-width:100%; min-width:0; padding:6px 9px; border:1px solid #34516d; border-radius:9px; background:#15283c; color:#deefff; font-size:12px }
+.attachment img { width:46px; height:46px; border-radius:5px; object-fit:cover }
+.attachment span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px }
+.attachment-remove { flex-shrink:0; border:0; background:none; color:#a8bbce; font-size:21px; cursor:pointer }
+.message.user:has(.attachment-list:not([hidden])) { flex-wrap:wrap }

@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/runtime.css">
   <script src="/params.js" defer></script>
   <script src="/markdown.js" defer></script>
+  <script src="/attachments.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/runtime.js" defer></script>
   <script src="/hub.js" defer></script>
@@ -58,8 +59,8 @@
       </section>
     </aside>
     <main>
-      <header class="topbar"><div class="location"><button id="open-sidebar" class="icon-button" aria-label="Open sidebar"><svg><use href="#i-panel"/></svg></button><span class="location-prefix">Workspace <span class="slash">/</span></span><span id="chat-title">New conversation</span></div><div class="topbar-actions"><label class="quick-profile" title="GGUF optimization profile"><span>Optimize</span>
-            <select id="quick-profile" aria-label="GGUF optimization">
+      <header class="topbar"><div class="location"><button id="open-sidebar" class="icon-button" aria-label="Open sidebar"><svg><use href="#i-panel"/></svg></button><span class="location-prefix">Workspace <span class="slash">/</span></span><span id="chat-title">New conversation</span></div><div class="topbar-actions"><label class="quick-profile"><span>Optimize</span>
+            <select id="quick-profile" aria-label="Model optimization">
               <option value="off">Off</option><option value="repeat">N-gram drafting</option>
               <option value="prefill">Tuned prefill</option><option value="memory">Q8 KV cache</option>
               <option value="basinkv" id="opt-basinkv" hidden disabled>BasinKV · CUDA</option>
@@ -105,7 +106,7 @@
         </div>
         <div id="messages"></div>
       </div>
-      <footer><div class="composer-wrap"><div id="notice" role="status" hidden></div><div id="model-compatibility" role="status" hidden style="padding:10px;color:#aac5e8;font-size:13px"></div><form id="composer"><textarea id="prompt" rows="1" aria-label="Message" placeholder="Message your model…"></textarea><button id="send" type="submit" aria-label="Send message"><svg><use href="#i-arrow"/></svg><span class="stop-icon"></span></button></form><div class="composer-hint"><span><b>Return</b> to send <i>·</i> <b>Shift + Return</b> for a new line</span><span class="local-badge"><i></i> Local session</span></div></div></footer>
+      <footer><div class="composer-wrap"><div id="notice" role="status" hidden></div><div id="model-compatibility" role="status" hidden style="padding:10px;color:#aac5e8;font-size:13px"></div><div id="attachments" class="attachment-list" aria-label="Attachments" hidden></div><input id="attachment-input" type="file" multiple hidden><form id="composer"><button id="attach" type="button" aria-label="Attach files and images" title="Attach files and images">+</button><textarea id="prompt" rows="1" aria-label="Message" placeholder="Message your model…"></textarea><button id="send" type="submit" aria-label="Send message"><svg><use href="#i-arrow"/></svg><span class="stop-icon"></span></button></form><div class="composer-hint"><span><b>Return</b> to send <i>·</i> <b>Shift + Return</b> for a new line</span><span class="local-badge"><i></i> Local session</span></div></div></footer>
     </main>
   </div>
   <dialog id="folders-dialog" aria-labelledby="folders-title">

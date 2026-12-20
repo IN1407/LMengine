@@ -273,11 +273,16 @@
       button.disabled = Boolean(starting || working);
     }
     const select = $("quick-profile");
-    const basin = $("opt-basinkv");
-    basin.hidden = basin.disabled = !model?.optimizations?.includes("basinkv");
+    const available = params.configureProfiles(select, model);
+    const description = profile === "basinkv" && model?.backend !== "cuda"
+      ? "Use a 4-bit KV cache on Apple Silicon. Quantization may change output."
+      : profiles[profile];
     select.value = profile;
-    select.disabled = Boolean(disabled || (profile === "off" && (mode !== "off" || chat.use_ssd || !(model?.optimizations?.length > 1))));
-    select.title = select.disabled ? "Choose a GGUF without Loop or Coconut and turn off SSD offload." : profiles[profile];
+    select.disabled = Boolean(disabled || (profile === "off" && (mode !== "off" || chat.use_ssd || !available)));
+    select.title = select.parentElement.title = mode !== "off" ? "Choose the original model without Loop or Coconut."
+      : chat.use_ssd ? "Turn off SSD offload to optimize."
+      : !available ? "Choose a compatible GGUF or Apple Silicon MLX model."
+      : disabled ? "Wait for the current operation to finish." : description;
 
     checkSelection(model, selection);
     const create = $("create-variant");
@@ -304,7 +309,7 @@
       if (mode === "off") lines.push(labels(present) + " active.");
       else if (model.littlebit) lines.push("LittleBit active.");
     }
-    else if (profile !== "off") lines.push(profiles[profile]);
+    else if (profile !== "off") lines.push(description);
     else if (!working) lines.push("Choose features to create a separate model. The original stays available.");
     if (mode !== "off") {
       if (mode !== "coconut") lines.push("Loop · " + (model?.trained_passes || 2) + " passes.");

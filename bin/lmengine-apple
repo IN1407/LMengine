@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build into the ignored build tree. Keep the existing LMengine worker and extension intact.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "$(uname -sm)" != "Darwin arm64" ]; then
+    echo 'This worker requires an Apple Silicon Mac. Use bin/lmengine for CUDA.' >&2
+    exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$root/build/rust-tools/cargo/bin/cargo" ]; then
+    export CARGO_HOME="$root/build/rust-tools/cargo"
+    export RUSTUP_HOME="$root/build/rust-tools/rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+elif ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+export PYO3_PYTHON="$root/.venv/bin/python"
+export CARGO_TARGET_DIR="$root/build/apple-rust"
+manifest="$root/rust/apple/Cargo.toml"
+if [ "${1:-}" = test ]; then
+    cargo test --locked --manifest-path "$manifest"
+    shift
+    set -- --self-test "$@"
+fi
+if command -v cargo >/dev/null 2>&1; then
+    cargo build --locked --quiet --release --manifest-path "$manifest"
+elif [ ! -f "$CARGO_TARGET_DIR/release/liblmengine_apple.dylib" ]; then
+    echo 'Install Rust with Cargo to build Apple optimization profiles.' >&2
+    exit 1
+fi
+exec "$PYO3_PYTHON" -B "$root/rust/apple/run.py" "$@"

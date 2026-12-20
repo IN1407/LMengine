@@ -67,7 +67,7 @@ def _arguments(value):
     return value
 
 
-def messages_for_chat(messages, *, render=False):
+def messages_for_chat(messages, *, render=False, allow_images=False):
     """Keep OpenAI arguments serialized on the wire and give Jinja real mappings."""
     if not isinstance(messages, list) or not messages:
         raise ValueError("Expected text chat messages")
@@ -79,11 +79,18 @@ def messages_for_chat(messages, *, render=False):
         text = message.get("content")
         if isinstance(text, list):
             if not all(
-                isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+                isinstance(p, dict) and (
+                    p.get("type") == "text" and isinstance(p.get("text"), str)
+                    or allow_images and role == "user" and p.get("type") == "image_url"
+                    and isinstance(p.get("image_url"), dict) and isinstance(p["image_url"].get("url"), str)
+                    and p["image_url"]["url"].startswith(("data:image/png;base64,", "data:image/jpeg;base64,",
+                                                        "data:image/webp;base64,", "data:image/gif;base64,"))
+                )
                 for p in text
             ):
-                raise ValueError("Only text content parts are supported")
-            text = "".join(p["text"] for p in text)
+                raise ValueError("This model runtime accepts text only, or the attachment format is unsupported.")
+            if not any(p.get("type") == "image_url" for p in text):
+                text = "".join(p["text"] for p in text)
         turn = {"role": "system" if role == "developer" else role}
         if isinstance(message.get("name"), str):
             turn["name"] = message["name"]
@@ -119,7 +126,7 @@ def messages_for_chat(messages, *, render=False):
             if not isinstance(ident, str) or not ident:
                 raise ValueError("Tool results require a tool_call_id")
             turn["tool_call_id"] = ident
-        if not isinstance(text, str):
+        if not isinstance(text, str) and not (allow_images and isinstance(text, list)):
             raise ValueError("Expected text chat messages")
         turn["content"] = text
         turns.append(turn)

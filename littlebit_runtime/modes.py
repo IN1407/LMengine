@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from . import runtime_core
+from . import apple, runtime_core
 from .parameters import validate_param_value
 
 ARCHITECTURES = {"llama", "qwen2", "qwen3", "gpt2"}
@@ -102,19 +102,21 @@ def validate_load(model, options, use_ssd):
             raise ValueError("Ouro uses the checkpoint's trained recurrent depth.")
         plan = InferencePlan("both" if plan.latent_steps else "loop", model.trained_passes, plan.latent_steps)
     profile = options.get("optimization", "off")
+    managed = apple.handles(model, profile)
     if (
-        model.backend == "mlx"
+        not managed
+        and model.backend == "mlx"
         and options.get("kv_bits") is not None
         and (plan.mode != "off" or model.overlay or model.architecture in QWEN4)
     ):
-        raise ValueError("This MLX decoder requires full precision KV caches.")
+        raise ValueError("Clear manual MLX KV cache bits. Use Optimize on a supported original model for quantized KV.")
     if plan.mode != "off":
         reason = unsupported_reason(model)
         if reason:
             raise ValueError(reason)
         if use_ssd or profile != "off":
             raise ValueError(
-                "Switch off SSD offload and GGUF optimization profiles before using experimental passes."
+                "Switch off SSD offload and optimization profiles before using experimental passes."
             )
         if model.id.startswith("gguf/") and not 2 <= options.get("context_length", 4096) <= 1048576:
             raise ValueError("Experimental GGUF context_length must be between 2 and 1048576.")
@@ -125,8 +127,11 @@ def validate_load(model, options, use_ssd):
             raise ValueError(
                 "Experimental GGUF passes require the default F16 KV cache and no context shifting."
             )
-    if profile != "off" and (use_ssd or not model.id.startswith("gguf/")):
-        raise ValueError("Optimization profiles require a native GGUF worker without SSD offload.")
+    if profile != "off" and (use_ssd or (not managed and not model.id.startswith("gguf/"))):
+        raise ValueError("Optimization requires a compatible MLX or GGUF model without SSD offload.")
+    if managed:
+        apple.validate(model, options)
+        return plan
     if profile == "basinkv":
         from . import betelgeuse
 

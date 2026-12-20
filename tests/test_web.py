@@ -2,6 +2,7 @@
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import base64
 import json
 from pathlib import Path
 import tempfile
@@ -14,6 +15,14 @@ from littlebit_runtime import web
 
 
 class WebTest(unittest.TestCase):
+    def test_document_attachment_extraction(self):
+        from littlebit_runtime.attachments import extract
+        self.assertEqual(extract({"name": "notes.txt", "data": base64.b64encode(b"hello").decode()}), {"text": "hello"})
+        with self.assertRaisesRegex(ValueError, "binary"):
+            extract({"name": "data.bin", "data": base64.b64encode(b"\x00abc").decode()})
+        with self.assertRaises(ValueError):
+            extract({"name": "notes.txt", "data": "%%%!"})
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

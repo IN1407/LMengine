@@ -24,7 +24,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from . import betelgeuse, chat_format, modes, runtime_core, packing, tool_calls, variants
+from . import apple, attachments, betelgeuse, chat_format, modes, runtime_core, packing, tool_calls, variants, vision
 from .folders import ModelFolders
 from .scheduler import Scheduler, SchedulingError
 from .residency import LoadConflict, WorkerPool
@@ -48,7 +48,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/hub.css": ("hub.css", "text/css"), "/server.js": ("server.js", "text/javascript"),
           "/server.css": ("server.css", "text/css"), "/params.js": ("params.js", "text/javascript"),
           "/params.css": ("params.css", "text/css"), "/runtime.js": ("runtime.js", "text/javascript"),
-          "/runtime.css": ("runtime.css", "text/css")}
+          "/runtime.css": ("runtime.css", "text/css"),
+          "/attachments.js": ("attachments.js", "text/javascript")}
 
 
 class ClientInputError(ValueError):
@@ -79,15 +80,17 @@ class Model:
     def describe(self):
         reason = modes.unsupported_reason(self)
         profiles = ["off"]
-        if self.available and self.id.startswith("gguf/") and self.variant_mode in (None, "off"):
+        if self.backend == "mlx" and apple.supported(self):
+            profiles.extend(apple.PROFILES)
+        elif self.available and self.id.startswith("gguf/") and self.variant_mode in (None, "off"):
             profiles.extend(["memory", "prefill", "repeat"])
-            if not betelgeuse.unavailable(self):
+            if apple.supported(self) or not betelgeuse.unavailable(self):
                 profiles.append("basinkv")
         ssd = {k:v for k,v in self.ssd.items() if k != "path"} if self.ssd else self.ssd
         return {"id": self.id, "name": self.name, "backend": self.backend, "ssd": ssd,
                 "architecture":self.architecture, "modes":["off"] if reason else list(modes.MODES),
                 "mode_reason":reason, "littlebit":self.littlebit, "packing":packing.describe(self),
-                "optimizations": profiles, "features": variants.features(self),
+                "optimizations": profiles, "features": variants.features(self), "vision": vision.available(self),
                 "chat_format": chat_format.display_profile(self),
                 "variant_mode": self.variant_mode, "source_id": self.source_id,
                 "trained_passes": self.trained_passes, "base_name":variants.base_name(self),
@@ -262,7 +265,10 @@ class Worker:
         self.load_options = dict(load_options or {})
         self.plan = modes.validate_load(model, self.load_options, use_ssd)
         self.profile = self.load_options.get("optimization", "off")
-        self.effective = runtime_core.profile(self.profile, ctx, runtime_core.memory_mib() if self.profile != "off" else 0)
+        self.apple_worker = apple.handles(model, self.profile)
+        self.vision_worker = vision.available(model) and self.profile == "off" and self.plan.mode == "off" and not use_ssd
+        self.effective = {} if self.apple_worker else runtime_core.profile(
+            self.profile, ctx, runtime_core.memory_mib() if self.profile != "off" else 0)
         self.effective.update(self.load_options)
         if self.profile != "off" and "ubatch_size" in self.effective and "ubatch_size" not in self.load_options:
             self.effective["ubatch_size"] = min(self.effective["ubatch_size"], self.effective.get("batch_size", ctx))
@@ -282,6 +288,18 @@ class Worker:
             from .ssd import command_for_model
             command = command_for_model(model.path, host="127.0.0.1", port=self.port,
                                         budget_gb=ram_budget_gb, ctx=ctx, backend=model.backend)
+        elif self.apple_worker:
+            command = apple.command(model, self.profile, ctx, self.port, self.load_options)
+        elif self.vision_worker:
+            self.parallel = 1
+            self.independent_contexts = False
+            command = [sys.executable, "-m", "littlebit_runtime.vision", "--model", str(model.path),
+                       "--max-kv-size", str(ctx), "--max-num-seqs", "1", *addr]
+            step = self.load_options.get("ubatch_size") or self.load_options.get("batch_size")
+            if step:
+                command += ["--prefill-step-size", str(step)]
+            if self.load_options.get("kv_bits") is not None:
+                command += ["--kv-bits", str(self.load_options["kv_bits"])]
         elif model.backend == "mlx" and (self.plan.mode != "off" or model.overlay or model.architecture in modes.QWEN4):
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server",
                        "--model", str(model.path), "--architecture", "mlx", "--alias", model.id,
@@ -349,6 +367,11 @@ class Worker:
     def _read_logs(self):
         with self.process.stdout as stream:
             for line in stream:
+                if line.startswith("littlebit_apple_plan=") and getattr(self, "apple_worker", False):
+                    plan = json.loads(line.partition("=")[2])
+                    plan.pop("flags", None)
+                    self.effective = {**self.effective, **plan}
+                    continue
                 progress = re.fullmatch(r"littlebit_loading=(\d{1,20})/(\d{1,20})", line.strip())
                 if progress:
                     done, total = map(int, progress.groups())
@@ -372,8 +395,13 @@ class Worker:
                 raise ValueError(f"{self.model.name} exited during load. " + " ".join(list(self.diagnostics)[-4:]))
             conn = HTTPConnection("127.0.0.1", self.port, timeout=2)
             try:
-                conn.request("GET", "/v1/models" if self.model.backend == "mlx" else "/health")
-                if conn.getresponse().status == 200 and (self.model.backend != "mlx" or self.model_bytes is not None):
+                vision_worker = getattr(self, "vision_worker", False)
+                conn.request("GET", "/health" if vision_worker else "/v1/models" if self.model.backend == "mlx" else "/health")
+                result = conn.getresponse()
+                ready = result.status == 200
+                if vision_worker:
+                    ready = ready and json.loads(result.read()).get("model_ready", False)
+                if ready and (self.model.backend != "mlx" or self.model_bytes is not None):
                     self.state = "ready"
                     return
             except OSError:
@@ -486,7 +514,7 @@ class Engine(WorkerSlot):
         # context on fixed-buffer backends or override an explicit window.
         if (self.auto_context and model.backend == "mlx" and model.native_context
                 and params.get("max_tokens") == -1 and "context_length" not in options):
-            options["context_length"] = model.native_context
+            options["context_length"] = apple.capacity(model, options)
         return options
 
     def get_local_api(self):
@@ -875,6 +903,13 @@ class Handler(BaseHTTPRequestHandler):
             self.trace = None
 
     def handle_post(self):
+        if self.path == "/api/attachments":
+            try:
+                return self.reply(200, attachments.extract(self._read_json_body(15 * 1024 * 1024, "Attachment")))
+            except OverflowError as error:
+                return self.reply(413, {"error": {"message": str(error)}})
+            except (ValueError, TypeError) as error:
+                return self.reply(400, {"error": {"message": str(error)}})
         if self.path in ("/api/chat/eject", "/api/littlebit", "/api/variants", "/api/folders", "/api/hub/download", "/api/hub/cancel", "/api/settings",
                          "/api/presets", "/api/presets/apply", "/api/presets/delete") or self.path.startswith("/api/server/"):
             try:
@@ -931,7 +966,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             return self.reply(404, {"error": {"message": "Unknown path"}})
         try:
-            body = self._read_json_body(4 * 1024 * 1024, "Chat")
+            body = self._read_json_body(32 * 1024 * 1024, "Chat")
         except OverflowError as error:
             return self.reply(413, {"error": {"message": str(error)}})
         except (ValueError, TypeError) as error:
@@ -943,20 +978,25 @@ class Handler(BaseHTTPRequestHandler):
         # On the final chunk (or a plain completion) expose the profile which
         # actually ran, including when the caller did not request raw tokens.
         profile = getattr(worker, "profile", "off")
+        managed = getattr(worker, "apple_worker", False) is True
         finished = not streamed or event.get("usage") or any(c.get("finish_reason") for c in event.get("choices", []))
         if finished and profile in ("memory", "prefill", "repeat", "basinkv"):
             timings = event.get("timings") or {}
             report = {"profile":profile, "prompt_cache_mib":worker.effective.get("cache_mib")}
+            if managed:
+                report.update(backend=worker.model.backend, kv_bits=worker.effective.get("kv_bits"),
+                              sparse=worker.effective.get("sparse", False))
             if profile == "repeat":
                 drafted, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
-                report.update(method="ngram-mod", drafted=drafted, accepted=accepted,
+                report.update(method="ngram" if managed else "ngram-mod", drafted=drafted, accepted=accepted,
                               acceptance_rate=accepted / drafted if drafted else None)
             event["optimization"] = report
         verbose = event.pop("__verbose", None)
         if isinstance(verbose, dict) and "prompt" in verbose:
             tokens = verbose.get("tokens", [])
             completion_tokens = ((event.get("usage") or {}).get("completion_tokens")) or 0
-            if not tokens and streamed and (getattr(worker, "use_ssd", False) or profile == "basinkv") and completion_tokens > 0:
+            if not tokens and streamed and (getattr(worker, "use_ssd", False) or
+                    (profile == "basinkv" and not managed)) and completion_tokens > 0:
                 event["raw"] = {
                     "prompt": verbose["prompt"],
                     "response": None,
@@ -1032,7 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
             if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
                     not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
                 raise ValueError("ram_budget_gb must be between 2 and 1024 GiB")
-            messages = chat_format.template_messages(model, body.get("messages"))
+            can_see = vision.available(model) and saved.get("optimization", "off") == "off"
+            messages = chat_format.template_messages(model, body.get("messages"), allow_images=can_see)
             tool_options = tool_calls.tool_options(body)
             if body.get("max_completion_tokens") is not None:
                 if body.get("max_tokens") is not None and body["max_tokens"] != body["max_completion_tokens"]:
@@ -1092,6 +1133,8 @@ class Handler(BaseHTTPRequestHandler):
                 load = self.server.engine.load_options(model, merged_params)
                 worker = slot.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
                                      cancelled=self.disconnected, load_options=load)
+            if any(isinstance(m.get("content"), list) for m in messages) and not getattr(worker, "vision_worker", False):
+                raise ClientInputError("This loaded worker accepts text only. Turn Optimize off and load the original vision model.")
             effective_ctx = slot.session_ctx or slot.ctx
             context_window = effective_ctx
             if isinstance(getattr(worker, "plan", None), modes.InferencePlan):
@@ -1156,7 +1199,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientInputError("Prompt exceeds the selected context window")
                 cap = merged_params.get("max_tokens", -1)
                 merged_params["max_tokens"] = remaining if cap < 0 else min(cap, remaining)
-            mlx_experimental = model.backend == "mlx" and (model.overlay or model.architecture in modes.QWEN4 or
+            mlx_experimental = model.backend == "mlx" and not getattr(worker, "vision_worker", False) and (getattr(worker, "apple_worker", False) is True or
+                                 model.overlay or model.architecture in modes.QWEN4 or
                                  isinstance(plan, modes.InferencePlan) and plan.mode != "off")
             backend_kind = ("hf" if mlx_experimental else "mlx" if model.backend == "mlx"
                             else "torch" if model.backend.startswith("torch-")

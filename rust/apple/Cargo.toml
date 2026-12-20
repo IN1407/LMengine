@@ -1,0 +1,18 @@
+[package]
+name = "lmengine-apple"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "lmengine_apple"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lmengine_core = { package = "lmengine", path = "../.." }
+serde_json = "1"
+pyo3 = { version = "0.27", features = ["abi3-py310", "extension-module"] }

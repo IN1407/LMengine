@@ -864,6 +864,7 @@ context.window.LMengineParams = undefined;
 vm.createContext(context);
 vm.runInContext(fs.readFileSync('web/params.js', 'utf8'), context);
 vm.runInContext(fs.readFileSync('web/markdown.js', 'utf8'), context);
+vm.runInContext(fs.readFileSync('web/attachments.js', 'utf8'), context);
 context.LMengineParams = context.window.LMengineParams;
 vm.runInContext(fs.readFileSync('web/app.js', 'utf8').replace('renderAll(); poll(); setInterval(poll, 2000);', 'renderAll();'), context);
 vm.runInContext(fs.readFileSync('web/server.js', 'utf8'), context);

@@ -8,7 +8,7 @@
       title: 'Server optimization',
       open: true,
       fields: [
-        { key: 'optimization', label: 'GGUF optimization', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['repeat', 'N-gram drafting'], ['prefill', 'Tuned prefill'], ['memory', 'Q8 KV cache'], ['basinkv', 'Betelgeuse BasinKV · CUDA']], reload: true, hint: 'Off by default. Drafting helps repeated text. Q8 KV may change output. Requires ordinary inference and SSD off.' },
+        { key: 'optimization', label: 'Model optimization', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['repeat', 'N-gram drafting'], ['prefill', 'Tuned prefill'], ['memory', 'Q8 KV cache'], ['basinkv', 'BasinKV']], reload: true, hint: 'Drafting helps repeated text. KV quantization may change output. Turn off SSD offload first.' },
       ],
     },
     {
@@ -402,14 +402,10 @@
           control.disabled = disabled || label.hidden;
         }
         if (field.key === 'optimization') {
-          const allowed = modelMeta?.optimizations;
-          for (const option of control.options || []) {
-            if (option.value === 'basinkv') option.hidden = !allowed?.includes('basinkv');
-            option.disabled = Boolean(option.value && option.value !== 'off' && allowed && !allowed.includes(option.value));
-          }
-          control.disabled = disabled || allowed?.length === 1;
+          const available = configureProfiles(control, modelMeta);
+          control.disabled = disabled || !available;
           details.hidden = control.disabled;
-          if (hint) hint.textContent = control.disabled ? 'Choose a compatible GGUF model.' : field.hint;
+          if (hint) hint.textContent = field.hint;
         }
       }
       saveBtn.disabled = disabled;
@@ -526,7 +522,20 @@
     };
   }
 
+  function configureProfiles(control, model) {
+    const allowed = model?.optimizations || ['off'];
+    for (const option of control.options) {
+      if (option.value === 'basinkv') {
+        const label = model?.backend === 'cuda' ? 'CUDA' : 'Apple Q4';
+        if (option.textContent !== 'BasinKV · ' + label) option.textContent = 'BasinKV · ' + label;
+      }
+      option.disabled = option.hidden = Boolean(option.value && !allowed.includes(option.value));
+    }
+    return allowed.length > 1;
+  }
+
   window.LMengineParams = {
+    configureProfiles,
     ALL_KEYS,
     LOAD_KEY_SET,
     refreshSettings,

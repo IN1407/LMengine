@@ -6,12 +6,60 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from littlebit_runtime import betelgeuse, modes, runtime_core as core
+from littlebit_runtime import apple, betelgeuse, modes, runtime_core as core
 from littlebit_runtime.parameters import validate_params
-from littlebit_runtime.web import Model
+from littlebit_runtime.web import Engine, Model, WorkerSlot
 
 
 class ProfileTests(unittest.TestCase):
+    def test_apple_profiles_and_shared_context(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(apple.sys, "platform", "darwin"), \
+                patch.object(apple.platform, "machine", return_value="arm64"), \
+                patch.dict(os.environ, LMENGINE_DISABLE_RUST="0"):
+            root = Path(tmp)
+            (root / "config.json").write_text('{"model_type":"qwen4_moe"}')
+            model = Model("mlx/test", "test", "mlx", root, architecture="qwen4_moe", native_context=1048576)
+            self.assertEqual(model.describe()["optimizations"], ["off", "memory", "prefill", "repeat", "basinkv"])
+            for profile in apple.PROFILES:
+                options = {"optimization": profile}
+                modes.validate_load(model, options, False)
+                self.assertTrue(apple.handles(model, profile))
+                with self.assertRaisesRegex(ValueError, "SSD"):
+                    modes.validate_load(model, options, True)
+                with self.assertRaisesRegex(ValueError, "KV cache bits"):
+                    modes.validate_load(model, dict(options, kv_bits=8), False)
+            with patch.object(apple, "_capacity", return_value=65536):
+                engine = Engine(root, "metal")
+                options = engine.load_options(model, {"optimization": "memory", "max_tokens": -1})
+                self.assertEqual(options["context_length"], 65536)
+                slot = WorkerSlot(4096)
+                slot.pool.validate(slot, model, False, None, options)
+                with self.assertRaisesRegex(ValueError, "65,536"):
+                    slot.pool.validate(slot, model, False, None, dict(options, context_length=131072))
+                engine.shutdown()
+            with patch.dict(os.environ, LMENGINE_DISABLE_RUST="1"):
+                self.assertEqual(model.describe()["optimizations"], ["off"])
+            for extra in ({"variant_mode": "loop"}, {"overlay": root}, {"architecture": "unknown"}):
+                self.assertEqual(Model(**{**vars(model), **extra}).describe()["optimizations"], ["off"])
+
+    def test_metal_basin_never_uses_cuda(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(apple.sys, "platform", "darwin"), \
+                patch.object(apple.platform, "machine", return_value="arm64"), \
+                patch.dict(os.environ, LMENGINE_DISABLE_RUST="0"), \
+                patch.object(betelgeuse, "verify", side_effect=AssertionError("CUDA called")):
+            path = Path(tmp) / "model.gguf"
+            path.touch()
+            model = Model("gguf/test", "test", "metal", path, architecture="llama")
+            options = {"optimization": "basinkv"}
+            self.assertIn("basinkv", model.describe()["optimizations"])
+            modes.validate_load(model, options, False)
+            with self.assertRaisesRegex(ValueError, "cache_type_k"):
+                modes.validate_load(model, dict(options, cache_type_k="f16"), False)
+            command = apple.command(model, "basinkv", 4096, 1234, options)
+            self.assertIn("--managed", command)
+            self.assertIn(str(apple.LAUNCHER), command)
+            self.assertFalse(apple.handles(model, "memory"))
+
     def test_default_and_explicit_worker_args(self):
         for name in ("off", "repeat", "prefill", "memory", "basinkv"):
             for ctx in (512, 8192, 32768, 32769, 262144, 524288):

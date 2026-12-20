@@ -187,7 +187,7 @@ def template_options(model, plan, params, supplied=None):
     return options
 
 
-def template_messages(model, messages):
+def template_messages(model, messages, *, allow_images=False):
     from .tool_calls import messages_for_chat
 
     template = model_template(model)
@@ -201,7 +201,7 @@ def template_messages(model, messages):
         else "reasoning_content"
     )
     result = []
-    for turn in messages_for_chat(messages):
+    for turn in messages_for_chat(messages, allow_images=allow_images):
         if turn["role"] == "assistant":
             thought = turn.pop("reasoning_content", turn.pop("reasoning", None))
             if thought:

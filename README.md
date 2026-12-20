@@ -16,6 +16,7 @@ components retain their own licenses, including Samsung LittleBit's
 ## Features
 
 - Streaming chat with saved conversations, rename/delete controls, and model switching during a conversation.
+- Attach images and documents with the **+** button, drag files onto the message bar, or paste an image. Text, code, CSV, Markdown, PDF and DOCX files are included as text. Native image input uses MLX-VLM on supported local MLX vision checkpoints, including Qwen4. Turn Optimize off and select the original model for images.
 - Basic Markdown for bold, italic, headings, lists, quotes, links and code, with copy buttons on fenced code blocks. Model thinking appears in separate expandable blocks.
 - Sidebar token counts, generation speed, allocated model-weight memory, and inference-process RAM readings.
 - Hugging Face search, quantization/file choices, grouped split shards, progress, cancel, and resumable downloads.
@@ -53,11 +54,12 @@ After cloning or extracting the repository, choose the setup entry for your OS:
 | --- | --- | --- |
 | macOS | Double-click `setup.command` | `LMengine.command` |
 | Windows | Double-click `setup.cmd` | `LMengine.cmd` |
-| Linux | Run `./setup.sh` in a terminal | `LMengine.desktop` and a companion `LMengine.sh` |
+| Linux | Double-click `setup.desktop` (requires Python 3) or run `./setup.sh` | `LMengine.desktop` and a companion `LMengine.sh` |
 
-On Linux, double-click **LMengine.desktop** after setup. Your desktop environment
-may ask you to select **Allow Launching** or **Trust and Launch** for the new
-shortcut. The launcher opens a terminal and then your default browser; it does
+On Linux, keep **setup.desktop** in the project folder beside **setup.sh**.
+Double-click **LMengine.desktop** after setup. Your desktop environment
+may ask you to select **Allow Launching** or **Trust and Launch** for either
+file. The launcher opens a terminal and then your default browser. It does
 not depend on the file manager's setting for executing shell scripts. Keep the
 companion `LMengine.sh` next to the desktop entry. Setup uses the configured XDG
 Desktop location. Windows uses the system Desktop location, including redirected
@@ -225,18 +227,26 @@ the output. The preview explains unsupported selections. Loop and Coconut
 require SSD offload and optimization profiles off. GGUF requires the Rust
 worker, F16 KV cache and no context shifting. MLX uses full-precision KV state.
 
-### Optimize a GGUF
+### Optimize a GGUF or MLX model
 
-Select a GGUF without Loop or Coconut, turn off SSD offload, then use **Optimize**.
-All profiles start off. These are optional techniques adapted from the
+Choose the original model, turn off SSD offload and select **Optimize** in Chat.
+The choice applies on the next request. In **Local server**, choose **Server
+optimization** before loading the model. Match both profiles to share one
+copy of the weights. Profiles default to Off.
+
+On Apple Silicon, supported MLX text models (including Qwen4) use the
+[separate Rust and Metal worker](rust/apple/README.md). The first optimized
+load builds it with Cargo. Loop, Coconut and MLX overlays are incompatible
+with this worker. These are optional techniques adapted from the
 [Betelgeuse documentation](https://github.com/Betelgeuse-AI/Betelgeuse).
 
 | Choice | Behavior |
 | --- | --- |
 | N-gram drafting | Propose 2–8 tokens from matching eight-token sequences, then let the target model verify. Check accepted and drafted counts on the response. |
-| Tuned prefill | Choose logical and physical batch sizes using context length and installed RAM. Manual batch overrides take precedence. |
-| Q8 KV cache | Request Flash Attention with Q8 key/value caches and a prompt-cache cap of 128 MiB. Quantization can change the answer. |
-| BasinKV | Specialized opt-in external CUDA server for one supported hardware and checkpoint configuration. Local tests cover the launch checks only. Unavailable on CPU and Metal. |
+| Tuned prefill | Choose batch sizes using context length and installed RAM. Manual batch sizes cap MLX prefill steps. |
+| Q8 KV cache | Store keys and values in 8 bits. GGUF also requests Flash Attention and caps prompt caching at 128 MiB. Quantization can change the answer. |
+| BasinKV · Apple Q4 | Use 4-bit KV on MLX or Metal GGUF. Qwen4 MLX uses a packed Metal attention kernel on indexed layers. |
+| BasinKV · CUDA | Specialized external CUDA server for one supported hardware and checkpoint configuration. Local tests cover the launch checks only. |
 
 Drafting doubled decode speed on one repeated-text workload and slowed down
 others. See [paired measurements and tradeoffs](docs/optimization-results.md)

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Set up LMengine
+Comment=Install LMengine and create a Desktop shortcut
+Icon=utilities-terminal
+Exec=/usr/bin/env python3 -c "import os,sys,subprocess,urllib.parse as url; p=sys.argv[1]; p=url.unquote(url.urlsplit(p).path) if p.startswith('file:') else p; root=os.path.dirname(os.path.abspath(p)); code=subprocess.call(['/bin/sh',os.path.join(root,'setup.sh')],cwd=root); input('Setup failed. Press Enter to close. ') if code and sys.stdin.isatty() else None; sys.exit(code)" %k
+Terminal=true
+Categories=Development;Utility;
+StartupNotify=false

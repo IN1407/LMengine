@@ -464,7 +464,10 @@ function renderMessages() {
   msgBox.replaceChildren(...chat.messages.map(msg => {
     const node = el("article", "message " + msg.role);
     if (msg.role === "user") {
-      const body=el("div", "message-body"); renderText(body, msg.content); node.append(body); return node;
+      const body=el("div", "message-body"); renderText(body, msg.content); node.append(body);
+      const chips = el("div", "attachment-list");
+      window.LMengineAttachments.render(chips, msg.attachments || [], false);
+      node.append(chips); return node;
     }
     const head = el("div", "message-head"); head.append(icon("mark"), document.createTextNode(modelName(msg.model) + (msg.ssd ? " · SSD" : ""))); node.append(head);
     const {answer,reasoning,thinking} = displayParts(msg);
@@ -520,7 +523,9 @@ function updateControls() {
   const stop = running.has(current().id);
   $("send").classList.toggle("is-stop", Boolean(stop));
   $("send").setAttribute("aria-label", stop ? "Stop generation" : "Send message");
-  $("send").disabled = !stop && (ejecting || window.LMengineQuick?.saving() || !$("prompt").value.trim() ||
+  $("send").disabled = !stop && (ejecting || window.LMengineQuick?.saving() ||
+    window.LMengineAttachments.isBusy(current()) ||
+    (!$("prompt").value.trim() && !window.LMengineAttachments.filesFor(current()).length) ||
     !inventory.models.some(m => m.id === current().model && m.available !== false) || Boolean(inventory.unreachable));
   const selected = inventory.models.find(m => m.id === current().model);
   $("model-compatibility").textContent = selected?.reason || "";
@@ -576,6 +581,7 @@ function renderAll() {
   $("prompt").value = current().draft || "";
   syncSystemPromptUI();
   fitPrompt(); renderMessages(); updateControls();
+  window.LMengineAttachments.refresh();
 }
 function redraw(chat) {
   if (chat.id === state.active && !drawFrame) drawFrame = requestAnimationFrame(() => {
@@ -611,17 +617,26 @@ async function send() {
   const chat=current();
   if (running.has(chat.id)) { running.get(chat.id).abort(); return; }
   const text=$("prompt").value.trim();
-  if (!text || !chat.model) return;
+  if ((!text && !window.LMengineAttachments.filesFor(chat).length) || !chat.model ||
+      window.LMengineAttachments.isBusy(chat)) return;
   if (ejecting || window.LMengineQuick?.saving()) return;
   if (chat.use_ssd && !$("ssd-budget").reportValidity()) return;
   notice("");
   const model = chat.model;
   const use_ssd = Boolean(chat.use_ssd && inventory.models.find(m => m.id === model)?.ssd?.eligibleMoE);
   const ram_budget_gb = use_ssd ? chat.ram_budget_gb : undefined;
-  const user = {id:newId(),role:"user",content:text};
+  const attached = window.LMengineAttachments.filesFor(chat);
+  if (attached.some(f => f.image) && !inventory.models.find(m => m.id === model)?.vision) {
+    notice("The selected model runtime does not accept images. Select a vision model.");
+    return;
+  }
+  if (attached.some(f => f.image) && (window.LMengineParams?.getModelParams("chat", model)?.optimization || "off") !== "off") {
+    notice("Turn Optimize off to use this model’s vision encoder."); return;
+  }
+  const user = {id:newId(),role:"user",content:text,attachments:window.LMengineAttachments.take(chat)};
   chat.messages.push(user);
-  const messages = chat.messages.filter(m => m.content || m.reasoning).map(m => {
-    if (m.role === "user") return {role:"user",content:m.content};
+  const messages = chat.messages.filter(m => m.content || m.reasoning || m.attachments?.length).map(m => {
+    if (m.role === "user") return {role:"user",content:window.LMengineAttachments.content(m)};
     const {answer,reasoning}=displayParts(m);
     return {role:"assistant",content:answer,...(reasoning ? {reasoning_content:reasoning} : {})};
   });
@@ -629,7 +644,7 @@ async function send() {
   const reply = {id:newId(),role:"assistant",model,chatFormat,ssd:use_ssd,content:"",reasoning:"",pending:true};
   const controller = new AbortController();
   running.set(chat.id, controller);
-  if (chat.title === "New conversation" && chat.messages.length === 1) chat.title = text.slice(0,64);
+  if (chat.title === "New conversation" && chat.messages.length === 1) chat.title = (text || user.attachments[0].name).slice(0,64);
   chat.messages.push(reply); chat.draft=""; chat.updated=Date.now(); followScroll=true; renderAll(); save();
   let first, last;
   try {
@@ -776,6 +791,7 @@ $("prompt").onkeydown = e => {
   }
 };
 $("composer").onsubmit = e => { e.preventDefault(); send(); };
+window.LMengineAttachments.init();
 $("transcript").onscroll = e => {
   const t=e.currentTarget; followScroll=t.scrollHeight-t.scrollTop-t.clientHeight < 72;
 };

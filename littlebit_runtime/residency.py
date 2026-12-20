@@ -2,7 +2,7 @@
 
 import threading
 
-from . import modes
+from . import apple, modes
 from .parameters import split_load_options
 
 
@@ -47,16 +47,18 @@ class WorkerPool:
                     del self._models[entry.worker.model.id]
                 entry.worker.stop()
 
-    def _match(self, slot, model, use_ssd, budget, load_options):
+    def _match(self, slot, model, use_ssd, budget, load_options, capacity):
         """Resolve compatible settings under the pool lock, without changing any leases."""
         ctx, _, _, options = split_load_options(load_options, slot.ctx)
         if options:
             modes.validate_load(model, {**options, "context_length": ctx}, use_ssd)
         if options.get("optimization") == "off":
             options.pop("optimization")
-        dynamic = model.backend == "mlx" and model.native_context
+        dynamic = model.backend == "mlx" and capacity
         if dynamic:
-            ctx = min(ctx, model.native_context)
+            if capacity < model.native_context and ctx > capacity and "context_length" in (load_options or {}):
+                raise ValueError(f"Reduce context length to {capacity:,} tokens or less for this Apple profile.")
+            ctx = min(ctx, capacity)
         entry = self._models.get(model.id)
         if entry and entry.worker.process.poll() is not None:
             entry = None
@@ -80,17 +82,19 @@ class WorkerPool:
                 )
             if not compatible:
                 entry = None
-        return entry, ctx, model.native_context if dynamic else ctx, options
+        return entry, ctx, capacity if dynamic else ctx, options
 
     def validate(self, slot, model, use_ssd, budget, load_options):
+        capacity = apple.capacity(model, load_options)
         with self._lock:
-            self._match(slot, model, use_ssd, budget, load_options)
+            self._match(slot, model, use_ssd, budget, load_options, capacity)
 
     def acquire(self, slot, factory, model, use_ssd, budget, load_options, cancelled):
+        capacity = apple.capacity(model, load_options)
         with self._lock:
             if slot.closing.is_set():
                 raise ValueError("The local server is stopping")
-            entry, ctx, capacity, options = self._match(slot, model, use_ssd, budget, load_options)
+            entry, ctx, capacity, options = self._match(slot, model, use_ssd, budget, load_options, capacity)
             if slot.resident is not entry:
                 self.release(slot)
             if entry is None:
