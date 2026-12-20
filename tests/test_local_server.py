@@ -39,7 +39,11 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         if body.get("stream"):
-            self.wfile.write(b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n')
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n')
+            if prompt in self.server.partial_streams:
+                self.server.partial_streams[prompt].wait(5)
+                return
+            self.wfile.write(b'data: [DONE]\n\n')
         else:
             self.wfile.write(b'{"choices":[{"message":{"role":"assistant","content":"hello"}}]}')
 
@@ -60,6 +64,7 @@ class ServerTests(unittest.TestCase):
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         self.upstream.arrivals = []
         self.upstream.gates = {}
+        self.upstream.partial_streams = {}
         self.upstream_thread = threading.Thread(target=self.upstream.serve_forever, daemon=True)
         self.upstream_thread.start()
         self.addCleanup(self.upstream.server_close)
@@ -384,6 +389,32 @@ class ServerTests(unittest.TestCase):
                     gate.set()
                 self.assertEqual(first.result()[0], 200)
                 self.assertEqual(pending.result()[0], 200)
+
+    def test_log_distinguishes_client_cancellation_from_unexpected_worker_eof(self):
+        self.start_loaded()
+        worker = self.service.loaded_worker()
+        gate = self.upstream.partial_streams["cancel"] = threading.Event()
+        try:
+            conn = HTTPConnection("127.0.0.1", self.service.port, timeout=5)
+            conn.request("POST", "/v1/chat/completions", json.dumps({
+                "stream": True, "messages": [{"role": "user", "content": "cancel"}]}))
+            with conn.getresponse() as response:
+                self.assertIn(b"hello", response.readline())
+                self.assertEqual(response.readline(), b"\n")
+            conn.close()
+            self.wait_until(lambda: self.owner.request_log.history)
+            row = self.owner.request_log.history[-1]
+            self.assertEqual(row["state"], "cancelled")
+            self.assertNotIn("error", self.owner.request_log.detail(row["id"])["response"])
+        finally:
+            gate.set()
+        self.upstream.partial_streams["incomplete"] = gate
+        _, output = self.complete(self.model, "incomplete", stream=True)
+        self.assertIn(b"ended before completion", output)
+        self.wait_until(lambda: len(self.owner.request_log.history) == 2)
+        row = self.owner.request_log.history[-1]
+        self.assertEqual((row["state"], row["status"]), ("error", 502))
+        self.assertIs(self.service.loaded_worker(), worker)
 
     def test_unload_invalidates_queued_requests_and_disconnect_frees_space(self):
         self.start_loaded()

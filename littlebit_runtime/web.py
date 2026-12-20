@@ -670,10 +670,15 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def stream_error(self, message):
+        # The disconnect watcher closes the upstream socket to stop generation.
+        # Its EOF is an expected cancellation when the client has gone away.
+        if self.disconnected():
+            return
+        self.response_status = 502
         try:
             line = b"data: " + json.dumps({"error": {"message": message}}).encode() + b"\n\n"
             if self.trace:
-                self.trace.output(line, streamed=True, status=502)
+                self.trace.output(line, streamed=True, status=self.response_status)
             self.wfile.write(line)
             self.wfile.flush()
         except OSError:
