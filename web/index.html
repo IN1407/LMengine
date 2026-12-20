@@ -59,13 +59,10 @@
       </section>
     </aside>
     <main>
-      <header class="topbar"><div class="location"><button id="open-sidebar" class="icon-button" aria-label="Open sidebar"><svg><use href="#i-panel"/></svg></button><span class="location-prefix">Workspace <span class="slash">/</span></span><span id="chat-title">New conversation</span></div><div class="topbar-actions"><label class="quick-profile"><span>Optimize</span>
-            <select id="quick-profile" aria-label="Model optimization">
-              <option value="off">Off</option><option value="repeat">N-gram drafting</option>
-              <option value="prefill">Tuned prefill</option><option value="memory">Q8 KV cache</option>
-              <option value="basinkv" id="opt-basinkv" hidden disabled>BasinKV · CUDA</option>
-            </select>
-          </label><button id="folders-open" type="button" class="params-open-btn" aria-label="Model folders" title="Add or manage local model folders"><svg><use href="#i-folder"/></svg><span>Folders</span></button><button id="params-open" class="params-open-btn" type="button"><svg><use href="#i-sliders"/></svg><span>Parameters</span></button></div></header>
+      <header class="topbar"><div class="location"><button id="open-sidebar" class="icon-button" aria-label="Open sidebar"><svg><use href="#i-panel"/></svg></button><span class="location-prefix">Workspace <span class="slash">/</span></span><span id="chat-title">New conversation</span></div><div class="topbar-actions">
+          <button id="quick-profile" type="button" class="quick-profile" popovertarget="profile-panel" disabled>Optimize <span id="profile-count">Off</span></button>
+          <div id="profile-panel" popover></div>
+          <button id="folders-open" type="button" class="params-open-btn" aria-label="Model folders" title="Add or manage local model folders"><svg><use href="#i-folder"/></svg><span>Folders</span></button><button id="params-open" class="params-open-btn" type="button"><svg><use href="#i-sliders"/></svg><span>Parameters</span></button></div></header>
       <section class="quick-tools" aria-label="Model builder">
         <div class="quick-row">
           <div id="quick-modes" role="group" aria-label="Features to add" aria-describedby="quick-note">

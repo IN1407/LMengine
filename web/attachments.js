@@ -82,6 +82,36 @@ window.LMengineAttachments = (() => {
     const images = files.filter(f => f.image).map(f => ({type:"image_url", image_url:{url:f.image}}));
     return images.length ? [{type:"text",text}, ...images] : text;
   }
+  function describe(messages, history) {
+    const names = new Map();
+    for (const turn of history) for (const file of turn.attachments || []) {
+      if (file.image) names.set(file.image, file.name);
+    }
+    return JSON.stringify(messages, (key, value) => {
+      if (value?.type === "image_url" && value.image_url?.url) {
+        return "[image " + (names.get(value.image_url.url) || "attachment") + "]";
+      }
+      return value;
+    }, 2);
+  }
+  function trace(chat, message) {
+    if (!chat) return null;
+    const index = chat.messages.findIndex(turn => turn.id === message.id);
+    const history = chat.messages.slice(0, index);
+    if (!history.some(turn => turn.attachments?.some(file => file.image))) return null;
+    return {
+      prompt: message.imagePrompt || describe(history.map(turn => ({
+        role:turn.role, content:turn.role === "user" ? content(turn) : turn.content,
+        ...(turn.reasoning ? {reasoning_content:turn.reasoning} : {})
+      })), history),
+      response: JSON.stringify({
+        role:"assistant", content:message.content || "",
+        ...(message.reasoning ? {reasoning_content:message.reasoning} : {})
+      }, null, 2),
+      note: "Message content with image filenames. This vision worker does not return a token-level trace." +
+        (message.imagePrompt ? "" : " Reconstructed from saved conversation history.")
+    };
+  }
   function init() {
     $("attach").onclick = () => $("attachment-input").click();
     $("attachment-input").onchange = event => {
@@ -113,5 +143,5 @@ window.LMengineAttachments = (() => {
     window.addEventListener("dragover", e => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
     window.addEventListener("drop", e => { if (e.dataTransfer.files.length) e.preventDefault(); });
   }
-  return {init, refresh, filesFor, isBusy, take, content, render};
+  return {init, refresh, filesFor, isBusy, take, content, render, describe, trace};
 })();

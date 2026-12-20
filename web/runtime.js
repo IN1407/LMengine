@@ -12,15 +12,8 @@
     coconut: "Feed the last hidden state back at the next position before generating text.",
     littlebit: "Pack supported weights into scaled binary factors. This can reduce answer quality.",
   };
-  const profiles = {
-    off: "Use the backend defaults.",
-    repeat: "Draft repeated text from matching n-grams. The model verifies each proposal. Uses extra RAM.",
-    basinkv: "Experimental NVIDIA profile. NVFP4 host history and a bounded GPU expert cache.",
-    memory: "Bound prompt caching and use Q8 KV caches. This may change the output.",
-    prefill: "Tune prompt batches for context length and memory. Short prompts may see little benefit.",
-  };
   const params = window.LMengineParams;
-  let saving = false;
+  const pendingProfiles = new Map();
   let starting = false;
   let owner = null;
   let foldersBusy = false;
@@ -133,19 +126,24 @@
     return folders({action:"add",path:$("folder-path").value.trim()});
   };
 
-  async function saveChoice(key, value) {
+  async function saveProfiles(value) {
     const id = current().model;
-    if (!id || saving || running.has(current().id)) return;
+    if (!id || running.has(current().id)) return;
     notice("");
-    saving = true;
+    const saving = pendingProfiles.has(id);
+    pendingProfiles.set(id, value);
     updateControls();
+    if (saving) return;
     try {
       await settingsReady;
-      await params.saveModelParams("chat", id, {[key]:value}, {replace:false});
+      do {
+        value = pendingProfiles.get(id);
+        await params.saveModelParams("chat", id, {optimization:value}, {replace:false});
+      } while (pendingProfiles.get(id) !== value);
     } catch (error) {
-      notice(error.message);
+      if (current().model === id) notice(error.message);
     } finally {
-      saving = false;
+      pendingProfiles.delete(id);
       updateControls();
     }
   }
@@ -158,7 +156,16 @@
       updateControls();
     };
   }
-  $("quick-profile").onchange = event => saveChoice("optimization", event.target.value);
+  const picker = params.profilePicker(saveProfiles);
+  const panel = $("profile-panel");
+  panel.append(picker.root);
+  function placePanel() {
+    const anchor = $("quick-profile").getBoundingClientRect();
+    panel.style.left = Math.max(10, Math.min(anchor.right, innerWidth - 10) - panel.offsetWidth) + "px";
+    panel.style.top = anchor.bottom + 8 + "px";
+  }
+  panel.addEventListener("toggle", placePanel);
+  window.addEventListener("resize", placePanel);
 
   function checkSelection(model, selection) {
     const key = JSON.stringify([model?.id, selection, model?.available, model?.features, inventory.unreachable, inventory.packing?.job_id, inventory.packing?.status]);
@@ -259,8 +266,8 @@
   function render(model, chat, info, busy) {
     const settings = params.getModelParams("chat", chat.model);
     const mode = model?.variant_mode || "off";
-    const profile = settings.optimization || "off";
-    const disabled = busy || saving || starting || !model || info.unreachable;
+    const profile = pendingProfiles.get(chat.model) || settings.optimization || "off";
+    const disabled = busy || starting || !model || info.unreachable;
     const working = info.packing?.status === "running";
     const present = model?.features || [];
     const selection = features.filter(k => chosen.has(k));
@@ -273,20 +280,20 @@
       button.disabled = Boolean(starting || working);
     }
     const select = $("quick-profile");
-    const available = params.configureProfiles(select, model);
-    const description = profile === "basinkv" && model?.backend !== "cuda"
-      ? "Use a 4-bit KV cache on Apple Silicon. Quantization may change output."
-      : profiles[profile];
-    select.value = profile;
+    const available = picker.sync(model, profile);
+    const active = params.profileLabels(profile);
+    const description = active.join(" + ") || "Use the backend defaults.";
+    $("profile-count").textContent = active.length || "Off";
     select.disabled = Boolean(disabled || (profile === "off" && (mode !== "off" || chat.use_ssd || !available)));
-    select.title = select.parentElement.title = mode !== "off" ? "Choose the original model without Loop or Coconut."
+    if (select.disabled && panel.matches(":popover-open")) panel.hidePopover();
+    select.title = mode !== "off" ? "Choose the original model without Loop or Coconut."
       : chat.use_ssd ? "Turn off SSD offload to optimize."
       : !available ? "Choose a compatible GGUF or Apple Silicon MLX model."
       : disabled ? "Wait for the current operation to finish." : description;
 
     checkSelection(model, selection);
     const create = $("create-variant");
-    create.disabled = Boolean(disabled || owner || working || !preview || preview.error);
+    create.disabled = Boolean(disabled || pendingProfiles.has(chat.model) || owner || working || !preview || preview.error);
     create.textContent = working ? "Creating…" : preview?.reused ?
       (preview.output === model?.id ? "Already added" : "Select existing") : "Create model";
     const note = $("quick-note");
@@ -323,6 +330,6 @@
     renderJob(info.packing, chat);
   }
 
-  window.LMengineQuick = {render, saving:() => saving};
+  window.LMengineQuick = {render, saving:() => pendingProfiles.has(current().model)};
   updateControls();
 })();

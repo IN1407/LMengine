@@ -95,7 +95,9 @@ def check_decoder(ext):
     drafted, decoder = decode(True, 0, 64)
     assert decoder.drafted > decoder.accepted and drafted == regular
     for bits in (4, 8):
-        assert decode(False, bits, 64)[0] == decode(False, bits, 256)[0]
+        regular, _ = decode(False, bits, 64)
+        drafted, decoder = decode(True, bits, 256)
+        assert decoder.drafted > decoder.accepted and drafted == regular
     print("MLX draft rollback, token limits and chunked Q4/Q8 prefill passed")
 
 

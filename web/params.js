@@ -8,7 +8,7 @@
       title: 'Server optimization',
       open: true,
       fields: [
-        { key: 'optimization', label: 'Model optimization', type: 'select', options: [['', 'Default (Off)'], ['off', 'Off'], ['repeat', 'N-gram drafting'], ['prefill', 'Tuned prefill'], ['memory', 'Q8 KV cache'], ['basinkv', 'BasinKV']], reload: true, hint: 'Drafting helps repeated text. KV quantization may change output. Turn off SSD offload first.' },
+        { key: 'optimization', label: 'Model optimization', type: 'profiles', reload: true },
       ],
     },
     {
@@ -219,15 +219,18 @@
       grid.className = 'params-grid';
 
       for (const field of group.fields) {
-        const label = document.createElement('label');
-        label.className = field.type === 'textarea' || field.type === 'stop' ? 'param-field param-wide' : 'param-field';
+        const label = document.createElement(field.type === 'profiles' ? 'div' : 'label');
+        label.className = ['profiles', 'textarea', 'stop'].includes(field.type) ? 'param-field param-wide' : 'param-field';
         const title = document.createElement('span');
         title.className = 'param-label';
         title.textContent = field.label;
-        label.append(title);
+        if (field.type !== 'profiles') label.append(title);
 
-        let control;
-        if (field.type === 'select' || field.type === 'bool') {
+        let control, picker;
+        if (field.type === 'profiles') {
+          picker = profilePicker(() => setDirty(true));
+          control = picker.root;
+        } else if (field.type === 'select' || field.type === 'bool') {
           control = document.createElement('select');
           const opts = field.type === 'bool'
             ? [['', field.defaultLabel || 'Default'], ['true', field.trueLabel || 'Enabled'], ['false', field.falseLabel || 'Disabled']]
@@ -256,7 +259,7 @@
           hint.textContent = field.hint;
           label.append(hint);
         }
-        inputs.set(field.key, { field, control, hint, label, details });
+        inputs.set(field.key, { field, control, hint, label, details, picker });
         grid.append(label);
       }
 
@@ -311,8 +314,12 @@
 
     function writeFields(params) {
       const p = params || {};
-      for (const [key, { field, control }] of inputs.entries()) {
+      for (const [key, { field, control, picker }] of inputs.entries()) {
         let val = p[key];
+        if (picker) {
+          picker.sync(modelMeta, val || 'off');
+          continue;
+        }
         if (key === 'reasoning_effort' && modelMeta?.chat_format?.reasoning_efforts) {
           val ??= p.enable_thinking == null ? '' : (p.enable_thinking ? 'high' : 'off');
           val = ({none: 'off', minimal: 'low', medium: 'low', max: 'xhigh'})[val] ?? val;
@@ -332,7 +339,11 @@
 
     function readFields() {
       const out = {};
-      for (const [key, { field, control }] of inputs.entries()) {
+      for (const [key, { field, control, picker }] of inputs.entries()) {
+        if (picker) {
+          out[key] = control.disabled ? null : picker.value();
+          continue;
+        }
         if ((key === 'reasoning_effort' && !modelMeta?.chat_format?.reasoning_efforts) ||
             (key === 'enable_thinking' && modelMeta?.chat_format?.reasoning_efforts)) {
           out[key] = null;
@@ -393,7 +404,7 @@
         ctxCtrl.placeholder = native ? `Default (Native: ${native.toLocaleString()})` : 'Default (4096)';
       }
       const disabled = !activeModel;
-      for (const { field, control, hint, label, details } of inputs.values()) {
+      for (const { field, control, label, details, picker } of inputs.values()) {
         control.disabled = disabled;
         if (field.key === 'enable_thinking' || field.key === 'reasoning_effort') {
           const hasEffort = Boolean(modelMeta?.chat_format?.reasoning_efforts);
@@ -401,11 +412,9 @@
             : hasEffort || modelMeta?.chat_format?.can_toggle_thinking === false;
           control.disabled = disabled || label.hidden;
         }
-        if (field.key === 'optimization') {
-          const available = configureProfiles(control, modelMeta);
-          control.disabled = disabled || !available;
+        if (picker) {
+          control.disabled = disabled || !picker.sync(modelMeta, picker.value());
           details.hidden = control.disabled;
-          if (hint) hint.textContent = field.hint;
         }
       }
       saveBtn.disabled = disabled;
@@ -522,20 +531,83 @@
     };
   }
 
-  function configureProfiles(control, model) {
-    const allowed = model?.optimizations || ['off'];
-    for (const option of control.options) {
-      if (option.value === 'basinkv') {
-        const label = model?.backend === 'cuda' ? 'CUDA' : 'Apple Q4';
-        if (option.textContent !== 'BasinKV · ' + label) option.textContent = 'BasinKV · ' + label;
-      }
-      option.disabled = option.hidden = Boolean(option.value && !allowed.includes(option.value));
+  const profileNames = {
+    repeat: 'N-gram drafting', prefill: 'Tuned prefill', memory: 'Q8 KV cache', basinkv: 'BasinKV',
+  };
+  function profileLabels(value) {
+    return (value || 'off').split('+').map(key => profileNames[key]).filter(Boolean);
+  }
+
+  function profilePicker(onChange) {
+    const root = document.createElement('div');
+    root.className = 'profile-picker';
+    root.setAttribute('role', 'group');
+    root.setAttribute('aria-label', 'Model optimization');
+    const head = document.createElement('div');
+    head.className = 'profile-heading';
+    const title = document.createElement('strong');
+    title.textContent = 'Optimizations';
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.textContent = 'Clear all';
+    head.append(title, clear);
+    const options = document.createElement('div');
+    options.className = 'profile-options';
+    const hint = document.createElement('small');
+    root.append(head, options, hint);
+    const choices = [];
+    let cuda = false;
+    const value = () => choices.filter(c => c.box.checked).map(c => c.key).join('+') || 'off';
+    function changed() {
+      clear.disabled = value() === 'off';
+      onChange(value());
     }
-    return allowed.length > 1;
+    for (const [key, name] of Object.entries(profileNames)) {
+      const row = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = key;
+      const text = document.createElement('span');
+      text.textContent = name;
+      row.append(box, text);
+      options.append(row);
+      choices.push({key, row, box, text});
+      box.onchange = () => {
+        if (box.checked) {
+          for (const other of choices) {
+            if (key === other.key) continue;
+            if ((key === 'basinkv' && (cuda || other.key === 'memory')) ||
+                (other.key === 'basinkv' && (cuda || key === 'memory'))) other.box.checked = false;
+          }
+        }
+        changed();
+      };
+    }
+    clear.onclick = () => {
+      for (const {box} of choices) box.checked = false;
+      changed();
+    };
+    function sync(model, selection) {
+      const allowed = model?.optimizations || ['off'];
+      const selected = selection.split('+');
+      cuda = model?.backend === 'cuda';
+      for (const {key, row, box, text} of choices) {
+        row.hidden = box.disabled = !allowed.includes(key);
+        box.checked = !row.hidden && selected.includes(key);
+        if (key === 'basinkv') text.textContent = 'BasinKV · ' + (cuda ? 'CUDA' : 'Apple Q4');
+      }
+      clear.disabled = value() === 'off';
+      hint.textContent = !allowed.includes('basinkv') ? 'Select any combination. Clear all to turn off.'
+        : cuda ? 'BasinKV runs alone on CUDA. The other options can run together.'
+        : 'Combine drafting and prefill with one cache. Selecting Q8 or BasinKV replaces the other.';
+      return allowed.length > 1;
+    }
+    return {root, sync, value};
   }
 
   window.LMengineParams = {
-    configureProfiles,
+    profilePicker,
+    profileLabels,
     ALL_KEYS,
     LOAD_KEY_SET,
     refreshSettings,

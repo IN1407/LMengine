@@ -263,6 +263,8 @@ class Worker:
         self.model = model
         self.ctx = ctx
         self.load_options = dict(load_options or {})
+        if "optimization" in self.load_options:
+            self.load_options["optimization"] = runtime_core.optimization_name(self.load_options["optimization"])
         self.plan = modes.validate_load(model, self.load_options, use_ssd)
         self.profile = self.load_options.get("optimization", "off")
         self.apple_worker = apple.handles(model, self.profile)
@@ -980,15 +982,17 @@ class Handler(BaseHTTPRequestHandler):
         profile = getattr(worker, "profile", "off")
         managed = getattr(worker, "apple_worker", False) is True
         finished = not streamed or event.get("usage") or any(c.get("finish_reason") for c in event.get("choices", []))
-        if finished and profile in ("memory", "prefill", "repeat", "basinkv"):
+        if finished and isinstance(profile, str) and profile != "off":
             timings = event.get("timings") or {}
-            report = {"profile":profile, "prompt_cache_mib":worker.effective.get("cache_mib")}
+            selected = profile.split("+")
+            report = {"profile":profile, "profiles":selected, "prompt_cache_mib":worker.effective.get("cache_mib")}
             if managed:
                 report.update(backend=worker.model.backend, kv_bits=worker.effective.get("kv_bits"),
                               sparse=worker.effective.get("sparse", False))
-            if profile == "repeat":
+            if "repeat" in selected:
                 drafted, accepted = timings.get("draft_n", 0), timings.get("draft_n_accepted", 0)
-                report.update(method="ngram" if managed else "ngram-mod", drafted=drafted, accepted=accepted,
+                report.update(method="ngram" if managed and worker.model.backend == "mlx" else "ngram-mod",
+                              drafted=drafted, accepted=accepted,
                               acceptance_rate=accepted / drafted if drafted else None)
             event["optimization"] = report
         verbose = event.pop("__verbose", None)
@@ -1228,7 +1232,8 @@ class Handler(BaseHTTPRequestHandler):
             if model.backend != "mlx":
                 payload["timings_per_token"] = True
             native_trace = body.get("include_raw") and model.id.startswith("gguf/")
-            report = native_trace or getattr(worker, "profile", None) in ("repeat", "memory", "prefill", "basinkv")
+            profile = getattr(worker, "profile", "off")
+            report = native_trace or (isinstance(profile, str) and profile != "off")
             if native_trace:
                 payload.update(verbose=True, return_tokens=True)
             conn = HTTPConnection("127.0.0.1", worker.port, timeout=300)

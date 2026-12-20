@@ -7,11 +7,41 @@ import unittest
 from unittest.mock import patch
 
 from littlebit_runtime import apple, betelgeuse, modes, runtime_core as core
-from littlebit_runtime.parameters import validate_params
+from littlebit_runtime.parameters import SettingsStore, split_load_options, validate_params
 from littlebit_runtime.web import Engine, Model, WorkerSlot
 
 
 class ProfileTests(unittest.TestCase):
+    def test_combined_profiles_persist_and_share_a_worker_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SettingsStore(Path(tmp))
+            store.set_model_params("chat", "test", {"optimization": ["memory", "repeat", "prefill"]})
+            store.set_model_params("server", "test", {"optimization": "prefill+memory+repeat"})
+            store = SettingsStore(Path(tmp))
+            for scope in ("chat", "server"):
+                saved = store.get_model_params(scope, "test")
+                self.assertEqual(saved, {"optimization": "repeat+prefill+memory"})
+                options = split_load_options(saved, 4096)[3]
+                self.assertEqual(options, saved)
+                plan = core.profile(options["optimization"], 4096, 32768)
+                self.assertEqual(plan["cache_mib"], 128)
+                self.assertEqual(plan["ubatch_size"], 2048)
+                for backend in ("cpu", "metal", "cuda"):
+                    flags = core.native_flags(backend, {**plan, **options})
+                    self.assertEqual(flags[flags.index("-ctk") + 1], "q8_0")
+                    self.assertEqual(flags[flags.index("--spec-type") + 1], "ngram-mod")
+            self.assertEqual(validate_params({"optimization": []}), {"optimization": "off"})
+
+    def test_combined_profile_conflicts_are_rejected(self):
+        for value in ("off+prefill", "repeat+unknown", ["basinkv", "memory"], "memory+repeat+basinkv"):
+            with self.assertRaises(ValueError):
+                validate_params({"optimization": value})
+        cuda = Model("gguf/x", "test", "cuda", Path("x.gguf"))
+        with self.assertRaisesRegex(ValueError, "CUDA"):
+            modes.validate_load(cuda, {"optimization": "repeat+basinkv"}, False)
+        with self.assertRaisesRegex(ValueError, "Flash"):
+            modes.validate_load(cuda, {"optimization": "repeat+memory", "flash_attn": "off"}, False)
+
     def test_apple_profiles_and_shared_context(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(apple.sys, "platform", "darwin"), \
                 patch.object(apple.platform, "machine", return_value="arm64"), \

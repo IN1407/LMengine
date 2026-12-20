@@ -25,7 +25,7 @@ def main():
     parser = argparse.ArgumentParser(description="Opt-in Apple Silicon inference server")
     parser.add_argument("--model", type=Path, help="Local GGUF file or MLX model directory")
     parser.add_argument(
-        "--profile", choices=["basinkv", "memory", "prefill", "repeat", "off"], default="basinkv"
+        "--profile", default="basinkv", help="Combine profiles with +, e.g. repeat+prefill+basinkv"
     )
     parser.add_argument("--ctx-size", type=int, default=8192)
     parser.add_argument(
@@ -58,13 +58,14 @@ def main():
         backend = "metal"
     else:
         parser.error("Provide a local .gguf file or a local MLX directory")
-    from littlebit_runtime.runtime_core import memory_mib
+    from littlebit_runtime.runtime_core import memory_mib, optimization_name
 
     ram = memory_mib()
     if not ram:
         print("RAM detection unavailable. Using a conservative 4 GiB planning limit.", file=sys.stderr)
         ram = 4096
     try:
+        args.profile = optimization_name(args.profile)
         plan = json.loads(
             extension.profile(backend, args.profile, args.ctx_size, ram, args.kv_mib, args.model,
                               args.managed and args.print_plan)

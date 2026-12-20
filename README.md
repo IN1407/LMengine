@@ -229,10 +229,17 @@ worker, F16 KV cache and no context shifting. MLX uses full-precision KV state.
 
 ### Optimize a GGUF or MLX model
 
-Choose the original model, turn off SSD offload and select **Optimize** in Chat.
-The choice applies on the next request. In **Local server**, choose **Server
-optimization** before loading the model. Match both profiles to share one
-copy of the weights. Profiles default to Off.
+Choose the original model, turn off SSD offload and open **Optimize** in Chat.
+Check any compatible options. Chat saves them per model and applies them on
+the next request. In **Local server**, choose the options under **Server
+optimization**, then click **Load model** or **Apply model settings**.
+Match the selections and other load settings to share one copy of the weights.
+Selection order does not matter. **Clear all** restores the default, Off.
+
+**N-gram drafting** and **Tuned prefill** can run together with either **Q8 KV
+cache** or **BasinKV · Apple Q4**. Choosing one cache replaces the other.
+The external **BasinKV · CUDA** server has a fixed configuration and runs
+alone. Normal CUDA GGUF workers can combine drafting, prefill and Q8.
 
 On Apple Silicon, supported MLX text models (including Qwen4) use the
 [separate Rust and Metal worker](rust/apple/README.md). The first optimized

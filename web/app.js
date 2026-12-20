@@ -424,18 +424,20 @@ function displayParts(msg) {
   };
 }
 function showRaw(msg) {
-  const tokenInfo = Array.isArray(msg.raw?.response_token_ids)
-    ? ` (${fmt.format(msg.raw.response_token_ids.length)} generated tokens)`
+  const raw = msg.raw || window.LMengineAttachments.trace(
+    state.chats.find(chat => chat.messages.some(turn => turn.id === msg.id)), msg);
+  const tokenInfo = Array.isArray(raw?.response_token_ids)
+    ? ` (${fmt.format(raw.response_token_ids.length)} generated tokens)`
     : "";
-  $("raw-note").textContent = msg.raw?.note || (msg.raw?.protocol ? `${msg.raw.protocol}${tokenInfo}` : "") ||
-    (msg.raw ? `Complete templated prompt and raw sampled response, including special tokens${tokenInfo}.`
+  $("raw-note").textContent = raw?.note || (raw?.protocol ? `${raw.protocol}${tokenInfo}` : "") ||
+    (raw ? `Complete templated prompt and raw sampled response, including special tokens${tokenInfo}.`
       : msg.pending ? "The token trace will be available when generation finishes."
         : "No token trace was saved for this reply. New replies include a Raw trace.");
-  $("raw-prompt").textContent = msg.raw?.prompt ?? "Unavailable";
-  $("raw-response").textContent = msg.raw?.response ?? (msg.raw?.note || "Unavailable");
-  $("raw-copy").disabled = !msg.raw || (msg.raw.prompt == null && msg.raw.response == null);
+  $("raw-prompt").textContent = raw?.prompt ?? "Unavailable";
+  $("raw-response").textContent = raw?.response ?? (raw?.note || "Unavailable");
+  $("raw-copy").disabled = !raw || (raw.prompt == null && raw.response == null);
   $("raw-copy").onclick = async () => {
-    try { await navigator.clipboard.writeText((msg.raw.prompt || "") + (msg.raw.response || "")); }
+    try { await navigator.clipboard.writeText((raw.prompt || "") + (raw.response || "")); }
     catch { notice("Copy is unavailable in this browser."); }
   };
   $("raw-dialog").showModal();
@@ -501,9 +503,9 @@ function renderMessages() {
     if (msg.usage && Number.isFinite(msg.usage.completion_tokens)) status.push(fmt.format(msg.usage.completion_tokens) + " tokens");
     if (msg.speed > 0) status.push(msg.speed.toFixed(1) + " tok/s");
     if (msg.prefill > 0) status.push(fmt.format(Math.round(msg.prefill)) + " prompt tok/s");
-    if (msg.optimization) status.push(({memory:"Q8 KV", prefill:"Tuned prefill", repeat:"N-gram drafting", basinkv:"BasinKV"})[msg.optimization]);
+    if (msg.optimization) status.push(...window.LMengineParams.profileLabels(msg.optimization));
     if (msg.drafted > 0) status.push(msg.accepted + "/" + msg.drafted + " draft tokens accepted");
-    else if (msg.optimization === "repeat") status.push("No drafts");
+    else if (msg.optimization?.split("+").includes("repeat")) status.push("No drafts");
     if (msg.firstMs > 0) status.push(Math.round(msg.firstMs) + " ms to first token");
     meta.append(document.createTextNode(status.join(" · ")));
     const raw = el("button", "raw-button", "Raw"); raw.type = "button";
@@ -656,6 +658,9 @@ async function send() {
     delete modelParams.ram_budget_gb;
     if (modelParams.max_tokens === undefined) modelParams.max_tokens = 512;
     if (systemPrompt.trim()) messages.unshift({role:"system",content:systemPrompt});
+    if (messages.some(turn => Array.isArray(turn.content))) {
+      reply.imagePrompt = window.LMengineAttachments.describe(messages, chat.messages);
+    }
     const sentAt = performance.now();
     awaitingResponse.add(chat.id);
     if (awaitingResponse.size === 1) loadTimer = setTimeout(trackLoad, 120);

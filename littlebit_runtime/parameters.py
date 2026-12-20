@@ -177,7 +177,7 @@ def validate_param_value(key: str, value):
     if key == "latent_steps":
         return _require_int(key, value, minimum=1, maximum=16)
     if key == "optimization":
-        return _require_choice(key, value, ("off", "memory", "prefill", "repeat", "basinkv"))
+        return runtime_core.optimization_name(value)
     if key == "threads":
         return _require_int(key, value, minimum=1, maximum=1024)
     if key in ("context_length", "batch_size", "ubatch_size", "max_input_tokens"):
@@ -275,7 +275,7 @@ def split_load_options(params: dict | None, default_ctx: int) -> tuple[int, bool
         value = params.get(key)
         if value is None:
             continue
-        extra[key] = value
+        extra[key] = runtime_core.optimization_name(value) if key == "optimization" else value
     return effective_ctx, use_ssd, ram_budget_gb, extra
 
 

@@ -8,6 +8,8 @@ import platform
 import subprocess
 import sys
 
+from . import runtime_core
+
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "bin/lmengine-apple"
 PROFILES = ("memory", "prefill", "repeat", "basinkv")
@@ -29,8 +31,10 @@ def supported(model):
 
 def handles(model, profile):
     # Keep the existing portable GGUF profiles and all CUDA paths intact.
-    return ((model.backend == "mlx" and profile in PROFILES)
-            or (model.backend == "metal" and profile == "basinkv")) and supported(model)
+    if not profile or profile == "off":
+        return False
+    return (model.backend == "mlx" or
+            (model.backend == "metal" and "basinkv" in profile.split("+"))) and supported(model)
 
 
 def validate(model, options):
@@ -74,10 +78,11 @@ def _capacity(path, profile, native, config_mtime):
 
 def capacity(model, options):
     native = model.native_context
-    profile = (options or {}).get("optimization")
+    profile = runtime_core.optimization_name((options or {}).get("optimization", "off"))
     if not native or model.backend != "mlx" or not handles(model, profile):
         return native
     native = min(1048576, native)
-    if profile in ("basinkv", "memory"):
-        native = _capacity(model.path, profile, native, (model.path / "config.json").stat().st_mtime_ns)
+    for cache in ("basinkv", "memory"):
+        if cache in profile.split("+"):
+            return _capacity(model.path, cache, native, (model.path / "config.json").stat().st_mtime_ns)
     return native

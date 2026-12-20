@@ -107,6 +107,21 @@ impl Geometry {
     }
 }
 
+fn cache_bits(name: &str) -> Result<u64, &'static str> {
+    let mut bits = 0;
+    for part in name.split('+') {
+        match part {
+            "basinkv" if bits != 8 => bits = 4,
+            "memory" if bits != 4 => bits = 8,
+            "basinkv" | "memory" => return Err("Q8 KV cache and BasinKV are mutually exclusive"),
+            "repeat" | "prefill" => (),
+            "off" if name == "off" => (),
+            _ => return Err("Invalid Apple optimization selection"),
+        }
+    }
+    Ok(bits)
+}
+
 fn build(
     backend: &str,
     name: &str,
@@ -122,12 +137,9 @@ fn build(
         return Err("Invalid unified memory or KV budget");
     }
     let metal = backend == "metal";
-    let bits = match name {
-        "basinkv" => 4,
-        "memory" => 8,
-        "repeat" | "prefill" | "off" => 0,
-        _ => return Err("Choose basinkv, memory, repeat, prefill or off"),
-    };
+    let bits = cache_bits(name)?;
+    let repeat = name.split('+').any(|s| s == "repeat");
+    let prefill = name.split('+').any(|s| s == "prefill");
     if bits == 0 && budget != 0 {
         return Err("--kv-mib applies only to basinkv and memory profiles");
     }
@@ -140,22 +152,33 @@ fn build(
     if bits > 0 && estimate > limit {
         return Err("KV estimate exceeds budget. Reduce --ctx-size or increase --kv-mib.");
     }
-    let mut settings = if name == "basinkv" {
+    let mut settings = if bits == 4 {
         let step = if ctx > 32768 || ram < 16384 { 256 } else { 512 };
         json!({"batch_size":step, "ubatch_size":step, "cache_mib":0,
                "flash_attn":"on","cache_type_k":"q4_0","cache_type_v":"q4_0",
                "load_mode":"mmap","ctx_shift":false})
     } else {
-        lmengine_core::profile(name, ctx, ram)?
+        lmengine_core::profile(if bits == 8 { "memory" } else { "off" }, ctx, ram)?
     };
+    // Preserve the cache format and its memory limits when adding other options.
+    for (enabled, key) in [(repeat, "repeat"), (prefill, "prefill")] {
+        if enabled {
+            let extra = lmengine_core::profile(key, ctx, ram)?;
+            for (field, value) in extra.as_object().ok_or("Invalid optimization plan")? {
+                if field != "cache_mib" || settings[field].is_null() {
+                    settings[field] = value.clone();
+                }
+            }
+        }
+    }
     let mut plan = json!({"backend":backend, "architecture":g.arch,"profile":name,
         "context":ctx, "kv_bits":bits, "kv_estimate_mib":(bits>0).then_some(estimate),
         "kv_budget_mib":(bits>0).then_some(limit),
-        "ngram":name=="repeat"});
+        "ngram":repeat, "tuned_prefill":prefill});
     if metal {
         settings["kv_offload"] = json!(true);
         let mut flags = lmengine_core::launch::flags("metal", &settings)?;
-        if name == "basinkv" {
+        if bits == 4 {
             // One context, so no hidden multiplication of the memory budget.
             let n = flags
                 .iter()
@@ -211,8 +234,8 @@ pub fn profile(
     auto_fit: bool,
 ) -> PyResult<String> {
     let g = Geometry::read(&model, backend).map_err(PyValueError::new_err)?;
-    let ctx = if auto_fit && backend == "mlx" && matches!(name, "memory" | "basinkv") {
-        let bits = if name == "memory" { 8 } else { 4 };
+    let bits = cache_bits(name).map_err(PyValueError::new_err)?;
+    let ctx = if auto_fit && backend == "mlx" && bits > 0 {
         let budget = if kv_mib == 0 { ram / 4 } else { kv_mib };
         fit(&g, ctx.min(1_048_576), bits, budget).map_err(PyValueError::new_err)?
     } else {
@@ -237,6 +260,23 @@ mod tests {
             index_dim: 128,
             ratio: 4,
         }
+    }
+    #[test]
+    fn combined_apple_profiles_preserve_cache_and_drafting() {
+        for (cache, bits) in [("memory", 8), ("basinkv", 4)] {
+            let name = format!("repeat+prefill+{cache}");
+            let p = build("mlx", &name, 65536, 32768, 0, &geometry()).unwrap();
+            assert_eq!(p["kv_bits"], bits);
+            assert_eq!(p["ngram"], true);
+            assert_eq!(p["prefill_max"], 512);
+            let p = build("metal", &name, 8192, 32768, 0, &geometry()).unwrap();
+            let flags = p["flags"].as_array().unwrap();
+            for value in ["ngram-mod", "2048", &format!("q{bits}_0")] {
+                assert!(flags.contains(&json!(value)));
+            }
+        }
+        assert!(cache_bits("memory+basinkv").is_err());
+        assert!(cache_bits("off+repeat").is_err());
     }
     #[test]
     fn apple_flags_are_distinct_from_cuda() {

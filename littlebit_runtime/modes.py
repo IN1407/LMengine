@@ -101,7 +101,8 @@ def validate_load(model, options, use_ssd):
         if options.get("loop_passes", model.trained_passes) != model.trained_passes:
             raise ValueError("Ouro uses the checkpoint's trained recurrent depth.")
         plan = InferencePlan("both" if plan.latent_steps else "loop", model.trained_passes, plan.latent_steps)
-    profile = options.get("optimization", "off")
+    profile = runtime_core.optimization_name(options.get("optimization", "off"))
+    selected = profile.split("+")
     managed = apple.handles(model, profile)
     if (
         not managed
@@ -132,13 +133,15 @@ def validate_load(model, options, use_ssd):
     if managed:
         apple.validate(model, options)
         return plan
-    if profile == "basinkv":
+    if "basinkv" in selected:
+        if len(selected) > 1:
+            raise ValueError("The external CUDA BasinKV profile must run on its own.")
         from . import betelgeuse
 
         betelgeuse.verify(model, options)
-    if profile == "memory" and options.get("flash_attn") == "off":
+    if "memory" in selected and options.get("flash_attn") == "off":
         raise ValueError("The lower-memory profile needs Flash Attention. Clear the manual override first.")
-    if profile == "memory" and any(
+    if "memory" in selected and any(
         options.get(k, "q8_0") != "q8_0" for k in ("cache_type_k", "cache_type_v")
     ):
         raise ValueError("Clear the manual key and value cache overrides before selecting Q8 KV cache.")

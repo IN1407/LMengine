@@ -179,8 +179,35 @@ def profile_python(name, ctx, ram):
     raise ValueError("Unsupported optimization profile")
 
 
+OPTIMIZATIONS = ("repeat", "prefill", "memory", "basinkv")
+
+
+def optimization_name(value):
+    """Keep old single-profile settings and give equivalent combinations one residency key."""
+    if value == "off" or value == []:
+        return "off"
+    parts = value.split("+") if isinstance(value, str) else value
+    if not isinstance(parts, list) or not all(p in OPTIMIZATIONS for p in parts):
+        raise ValueError("Choose N-gram drafting, Tuned prefill, Q8 KV cache or BasinKV.")
+    if "memory" in parts and "basinkv" in parts:
+        raise ValueError("Q8 KV cache and BasinKV use different cache formats. Choose one.")
+    return "+".join(p for p in OPTIMIZATIONS if p in parts)
+
+
 def profile(name, ctx, ram):
-    return json.loads(native.profile(name, ctx, ram)) if native else profile_python(name, ctx, ram)
+    parts = optimization_name(name).split("+")
+    if "basinkv" in parts and len(parts) > 1:
+        raise ValueError("The external CUDA BasinKV profile must run on its own.")
+    plan = {}
+    # Tuned prefill owns the batch sizes. Q8 keeps its smaller prompt-cache cap.
+    for key in ("off", "repeat", "memory", "prefill", "basinkv"):
+        if key not in parts:
+            continue
+        opts = json.loads(native.profile(key, ctx, ram)) if native else profile_python(key, ctx, ram)
+        if "cache_mib" in plan:
+            opts["cache_mib"] = min(plan["cache_mib"], opts["cache_mib"])
+        plan.update(opts)
+    return plan
 
 
 def flags_python(backend, options):

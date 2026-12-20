@@ -109,7 +109,7 @@
         progress.max = w.load_progress.total;
         progress.value = w.load_progress.done;
       } else progress.removeAttribute('value');
-      select.children[1].textContent = [label, w.shared ? 'Shared with Chat' : '', mode, profile && profile !== 'off' ? profile : '', queued ? `${queued} queued` : '',
+      select.children[1].textContent = [label, w.shared ? 'Shared with Chat' : '', mode, ...window.LMengineParams.profileLabels(profile), queued ? `${queued} queued` : '',
         w.rss_bytes != null ? bytes(w.rss_bytes) + ' RAM' : '', w.error].filter(Boolean).join(' · ');
       unload.textContent = w.model_status === 'loading' ? 'Cancel' : 'Unload';
       unload.title = w.shared ? 'Release the API session. Chat keeps the model loaded.' : 'Unload this model';
