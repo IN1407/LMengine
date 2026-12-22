@@ -83,6 +83,7 @@
             </div>
             <progress id="load-progress" aria-label="Loading model into RAM" hidden></progress>
           </div>
+          <button id="cancel-load" type="button" hidden>Cancel</button>
           <button id="eject-model" type="button" hidden><svg><use href="#i-eject"/></svg>Eject</button>
         </div>
         <div id="packing-job" hidden>
@@ -163,8 +164,12 @@
           <label id="server-budget-label" for="server-budget">RAM budget (GiB) <input id="server-budget" type="number" min="2" max="1024" step="0.5" placeholder="Auto"></label>
         </div>
         <div id="server-params-mount" class="server-params-mount"></div>
-        <div class="server-actions"><button id="server-load" class="server-primary" type="button">Load model</button></div>
-        <p>Saved server parameters apply to API requests for this model.</p>
+        <div id="server-load-actions" class="server-actions">
+          <button id="server-load" class="server-primary" type="button">Load model</button>
+          <button id="server-cancel" class="server-secondary" type="button" hidden>Cancel</button>
+          <button id="server-match" class="server-secondary" type="button" hidden>Use Chat optimizations</button>
+          <span id="server-load-note" role="status"></span>
+        </div>
         <div class="server-copy-row"><div><span>MODEL ID</span><code id="server-model-id">No model selected</code></div><button id="server-copy-model" class="server-secondary" type="button">Copy</button></div>
         <div class="server-metrics">
           <div><span>ACTIVE CONTEXT</span><strong id="server-ctx">—</strong></div>

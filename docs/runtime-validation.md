@@ -1,6 +1,6 @@
 # Runtime acceptance checks
 
-For the current top-bar builder, see [saved model variants](variant-validation.md).
+For the current top-bar builder, see [saved model variants](../README.md#inference-modes).
 The older measurements below use “Both” for Loop and Coconut selected together.
 
 Keep ordinary generation identical with the new switches off. Every experimental
@@ -57,9 +57,7 @@ worker still ran Both on MPS. No Rust-only GGUF modes were offered.
 The Python suite reports a PyTorch deprecation warning for the upstream RetNet
 TorchScript path. Compiling the C++ bridge reports two unused functions in the
 upstream llama.cpp Jinja headers. Neither warning indicates a failed check.
-The [performance report](optimization-results.md) records all gate decisions,
-including regressions. See [IMPOSSIBLE.md](../IMPOSSIBLE.md) for failed checks
-and retest instructions.
+The detailed performance report and retest notes are kept locally.
 
 ## Combined mode example
 
@@ -198,10 +196,12 @@ context will fit, generate correctly or improve speed.
 
 The recipe uses one sequence. It selects the short profile through 32,768
 positions and a larger host cache above that. The upper allocation limit is
-524,288. Full populated-context operation at that size is unverified. Hardware
-validation and the open retest are recorded in [IMPOSSIBLE.md](../IMPOSSIBLE.md).
+524,288. Full populated-context operation at that size is unverified.
 
 ## Reproduction
+
+The pytest and benchmark commands below require the local `tests/` and
+`tools/` directories. Git excludes both directories.
 
 Run from the project root with the pinned dependencies, both native builds,
 optional MLX dependencies and research fixtures installed. For a standard Rust

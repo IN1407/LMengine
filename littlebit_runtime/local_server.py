@@ -6,6 +6,7 @@ import json
 import math
 import threading
 from urllib.parse import urlsplit
+import uuid
 
 from . import modes
 from .parameters import GENERATION_KEYS, LOAD_KEYS, editor_params, request_defaults, validate_params
@@ -26,6 +27,7 @@ class APISlot(WorkerSlot):
         super().__init__(ctx, pool)
         self.model = model
         self.model_status = "loading"
+        self.load_id = None
         self.error = None
         self.loaded_params = {}
 
@@ -167,6 +169,11 @@ class LocalServer:
                 "waiting": len(schedule["waiting"]),
             }}
 
+    def _chat_profiles(self):
+        # The profile in RAM can differ from Chat's selection for its next turn.
+        return {w.model.id: getattr(w, "profile", "off") for slot in self.owner.scheduler.chat
+                if (w := slot.worker) and w.process.poll() is None and w.state in ("loading", "ready")}
+
     def status(self):
         self.owner.refresh_if_due()
         with self._state:
@@ -176,10 +183,12 @@ class LocalServer:
             for slot in slots:
                 slot.check_ready()
                 rows.append({"model_id": slot.model.id, "model_status": slot.model_status,
+                             "load_id": slot.load_id if slot.model_status == "loading" else None,
                              "error": slot.error, "loaded_params": dict(slot.loaded_params)})
             result = {"running": running, "port": self.port,
                       "base_url": f"http://127.0.0.1:{self.port}/v1" if running else None,
                       "models": [model.describe() for model in self.owner.library.values()],
+                      "chat_profiles": self._chat_profiles(),
                       "chat_models": [w.model.id for slot in self.owner.scheduler.chat
                                       if (w := slot.worker) and w.state == "ready" and w.process.poll() is None],
                       "workers": rows, "max_models": self.max_models,
@@ -245,6 +254,12 @@ class LocalServer:
             raise ServerError("SSD offload must be a boolean")
         if (effective_ssd or candidate_cfg.get("use_ssd") is True) and not (model.ssd or {}).get("eligibleMoE"):
             raise ServerError("SSD offload requires a supported MoE GGUF model")
+        # An unset preference can share a Chat cold start. An explicit Off
+        # or any saved selection always wins. Never copy generation settings.
+        if "optimization" not in candidate_cfg and not effective_ssd:
+            profile = self._chat_profiles().get(model_id, "off")
+            if profile != "off":
+                candidate_cfg = {**candidate_cfg, "optimization": profile}
         try:
             modes.validate_load(model, candidate_cfg, effective_ssd)
         except ValueError as exc:
@@ -272,9 +287,10 @@ class LocalServer:
                 except LoadConflict as exc:
                     raise ServerError(str(exc), 409) from exc
                 if params is not None:
-                    candidate_cfg = self.owner.settings.set_model_params("server", model_id, params, replace=False)
+                    self.owner.settings.set_model_params("server", model_id, params, replace=False)
                 slot.lock.acquire()
                 slot.model, slot.model_status, slot.error = model, "loading", None
+                slot.load_id = uuid.uuid4().hex
                 slot.loaded_params = candidate_cfg
                 self._slots.pop(model_id, None)
                 self._slots[model_id] = slot
@@ -299,9 +315,18 @@ class LocalServer:
 
             threading.Thread(target=load_worker, daemon=True, name="api-model-loader").start()
 
-    def unload(self, model_id=None):
+    def cancel_load(self, model_id, load_id):
+        if not isinstance(model_id, str) or not isinstance(load_id, str) or not load_id:
+            raise ServerError("Choose a pending model load.")
+        self.unload(model_id, pending_id=load_id)
+
+    def unload(self, model_id=None, *, pending_id=None):
         with self._control:
             with self._state:
+                if pending_id is not None:
+                    slot = self._slots.get(model_id)
+                    if not slot or slot.model_status != "loading" or slot.load_id != pending_id:
+                        raise ServerError("This load has already ended.", 409)
                 if model_id is None:
                     removed = self.slots()
                     self._slots.clear()

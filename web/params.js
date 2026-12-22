@@ -96,10 +96,10 @@
 
   let cachedSettings = { chat_models: {}, server_models: {}, presets: {}, defaults: {} };
 
-  async function api(path, data) {
+  async function api(path, data, signal) {
     const res = await fetch(path, data === undefined
       ? { cache: 'no-store' }
-      : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+      : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), signal });
     let body;
     try { body = await res.json(); } catch { body = {}; }
     if (!res.ok) throw new Error(body.error?.message || `Request failed (${res.status})`);
@@ -116,8 +116,8 @@
     return publish(await api('/api/settings'));
   }
 
-  async function saveModelParams(scope, model, params, { apply = false, replace = true } = {}) {
-    const res = await api('/api/settings', { scope, model, params, apply, replace });
+  async function saveModelParams(scope, model, params, { apply = false, replace = true, signal } = {}) {
+    const res = await api('/api/settings', { scope, model, params, apply, replace }, signal);
     publish(res.settings);
     return res;
   }
@@ -157,7 +157,8 @@
     return text.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
   }
 
-  function createEditor(container, { scope, onStatus, onApplied, getExtraParams } = {}) {
+  function createEditor(container, { scope, onStatus, onApplied, getExtraParams, onReload, onReloadEnd,
+                                    loadActions, defaultProfile, onProfileChange } = {}) {
     container.replaceChildren();
     let activeModel = null;
     let modelMeta = null;
@@ -228,7 +229,10 @@
 
         let control, picker;
         if (field.type === 'profiles') {
-          picker = profilePicker(() => setDirty(true));
+          picker = profilePicker(() => {
+            setDirty(true);
+            onProfileChange?.();
+          });
           control = picker.root;
         } else if (field.type === 'select' || field.type === 'bool') {
           control = document.createElement('select');
@@ -264,7 +268,8 @@
       }
 
       details.append(summary, grid);
-      groupsWrap.append(details);
+      if (group.id === 'runtime' && loadActions) root.append(details, loadActions);
+      else groupsWrap.append(details);
     }
 
     const actions = document.createElement('div');
@@ -278,11 +283,18 @@
     saveApplyBtn.className = 'params-btn-secondary';
     saveApplyBtn.textContent = 'Save & reload active model';
     saveApplyBtn.hidden = scope !== 'chat';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'params-btn-secondary';
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = 'Cancel loading';
+    cancelBtn.hidden = true;
+    let reload = null;
+    cancelBtn.onclick = () => reload?.abort();
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
     resetBtn.className = 'params-btn-secondary';
     resetBtn.textContent = 'Reset to defaults';
-    actions.append(saveBtn, saveApplyBtn, resetBtn);
+    actions.append(saveBtn, saveApplyBtn, cancelBtn, resetBtn);
 
     root.append(topInfo, presetBar, statusLine, groupsWrap, actions);
     container.append(root);
@@ -317,7 +329,7 @@
       for (const [key, { field, control, picker }] of inputs.entries()) {
         let val = p[key];
         if (picker) {
-          picker.sync(modelMeta, val || 'off');
+          picker.sync(modelMeta, val ?? defaultProfile?.(activeModel) ?? 'off');
           continue;
         }
         if (key === 'reasoning_effort' && modelMeta?.chat_format?.reasoning_efforts) {
@@ -417,9 +429,7 @@
           details.hidden = control.disabled;
         }
       }
-      saveBtn.disabled = disabled;
-      saveApplyBtn.disabled = disabled;
-      resetBtn.disabled = disabled;
+      saveBtn.disabled = saveApplyBtn.disabled = resetBtn.disabled = disabled || Boolean(reload);
       savePresetBtn.disabled = disabled;
       if (changedModel || forceRefresh) {
         writeFields(getModelParams(scope, activeModel));
@@ -488,16 +498,37 @@
     });
 
     async function doSave(apply) {
-      if (!activeModel) return;
+      if (!activeModel || reload) return;
+      const model = activeModel;
       try {
         const params = { ...readFields(), ...(getExtraParams ? getExtraParams() : {}) };
+        if (apply) {
+          reload = new AbortController();
+          saveBtn.disabled = saveApplyBtn.disabled = resetBtn.disabled = true;
+          presetBar.inert = groupsWrap.inert = true;
+          cancelBtn.hidden = false;
+          onReload?.(model, reload);
+        }
         showStatus(apply ? 'Saving and applying model configuration…' : 'Saving parameters…');
-        const res = await saveModelParams(scope, activeModel, params, { apply, replace: true });
+        const res = await saveModelParams(scope, model, params, { apply, replace: true, signal: reload?.signal });
+        if (model !== activeModel) return;
         writeFields(res.params);
         showStatus(apply ? 'Parameters saved and model reloaded.' : 'Parameters saved for this model.');
         if (onApplied) onApplied(res);
       } catch (err) {
-        showStatus(err.message, true);
+        if (reload?.signal.aborted) {
+          // The server saves settings before starting the model.
+          try { await refreshSettings(); } catch {}
+          if (model === activeModel) showStatus('Model loading cancelled.');
+        } else if (model === activeModel) showStatus(err.message, true);
+      } finally {
+        if (apply && reload) {
+          onReloadEnd?.(reload);
+          reload = null;
+          cancelBtn.hidden = true;
+          saveBtn.disabled = saveApplyBtn.disabled = resetBtn.disabled = !activeModel;
+          presetBar.inert = groupsWrap.inert = false;
+        }
       }
     }
 
@@ -524,6 +555,12 @@
 
     return {
       setModel,
+      profile: () => inputs.get('optimization')?.picker.value() || 'off',
+      setProfile(value) {
+        inputs.get('optimization')?.picker.sync(modelMeta, value);
+        setDirty(true);
+        onProfileChange?.();
+      },
       readParams: readFields,
       writeParams: writeFields,
       showStatus,

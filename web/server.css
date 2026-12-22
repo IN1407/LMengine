@@ -3,6 +3,8 @@
 #server-open svg { color:#6cc8ff; width:17px }
 #server-dialog { width:min(860px,calc(100vw - 32px)); max-width:none; max-height:calc(100dvh - 32px); padding:0; overflow:auto; border:1px solid #304b66; border-radius:18px; background:#0b1523; color:#e6f2ff }
 .server-params-mount { margin:14px 0 4px }
+#server-load-actions { margin:0; align-items:center }
+#server-load-note { flex:1 1 180px; color:#b8cee4; font-size:12px; line-height:1.5 }
 #server-dialog::backdrop { background:#020710cb; backdrop-filter:blur(4px) }
 .server-header { display:flex; justify-content:space-between; gap:20px; padding:26px 30px; background:radial-gradient(ellipse at 20% 0%,#173859,#101e30 60%); border-bottom:1px solid #263d55 }
 .server-kicker,.server-copy-row span,.server-metrics span { color:#79b9e2; font-size:11px; font-weight:700; letter-spacing:.12em }

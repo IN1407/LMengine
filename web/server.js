@@ -18,6 +18,9 @@
   }
   const serverParamsEditor = window.LMengineParams?.createEditor($('params-mount'), {
     scope: 'server',
+    loadActions: $('load-actions'),
+    defaultProfile: id => ssd.checked ? 'off' : (status?.chat_profiles?.[id] || 'off'),
+    onProfileChange: render,
     getExtraParams: () => {
       const { use_ssd, ram_budget_gb } = parseBudget();
       return {
@@ -63,6 +66,9 @@
     return `curl ${url}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '${json}'`;
   }
   const stateNames = {unloaded:'Unloaded', loading:'Loading', ready:'Ready', error:'Error'};
+  function cancelLoad(worker) {
+    return action('cancel', {model:worker.model_id, load_id:worker.load_id});
+  }
   function renderWorkers(workers, changing) {
     const schedule = status.scheduler;
     const multi = schedule?.mode === 'multi';
@@ -85,8 +91,6 @@
         select.onclick = () => { model.value = model_id; showError(''); render(); };
         const unload = document.createElement('button');
         unload.type = 'button'; unload.className = 'server-secondary';
-        unload.setAttribute('aria-label', 'Unload ' + model_id);
-        unload.onclick = () => action('unload', {model:model_id});
         row.append(select, unload);
         return row;
       }));
@@ -111,8 +115,14 @@
       } else progress.removeAttribute('value');
       select.children[1].textContent = [label, w.shared ? 'Shared with Chat' : '', mode, ...window.LMengineParams.profileLabels(profile), queued ? `${queued} queued` : '',
         w.rss_bytes != null ? bytes(w.rss_bytes) + ' RAM' : '', w.error].filter(Boolean).join(' · ');
-      unload.textContent = w.model_status === 'loading' ? 'Cancel' : 'Unload';
-      unload.title = w.shared ? 'Release the API session. Chat keeps the model loaded.' : 'Unload this model';
+      const loading = w.model_status === 'loading';
+      // The selected model has a Cancel button beside its load settings.
+      unload.hidden = loading && active;
+      unload.textContent = loading ? 'Cancel' : 'Unload';
+      unload.setAttribute('aria-label', (loading ? 'Cancel loading ' : 'Unload ') + w.model_id);
+      unload.onclick = loading ? () => cancelLoad(w) : () => action('unload', {model:w.model_id});
+      unload.title = w.shared ? 'Release the API session. Chat keeps the model loaded.' :
+        loading ? 'Cancel loading this model' : 'Unload this model';
       unload.disabled = changing;
     });
   }
@@ -223,10 +233,41 @@
     rawMode($('raw-panel').hidden);
   });
   $('raw-request').addEventListener('change', showRaw);
+  function chatProfile() {
+    return status?.chat_profiles?.[model.value] ?? window.LMengineParams?.getModelParams('chat', model.value).optimization;
+  }
+  $('match').addEventListener('click', () => serverParamsEditor.setProfile(chatProfile() || 'off'));
+  function renderLoadActions(selected, worker, changing) {
+    const loading = worker?.model_status === 'loading';
+    const inChat = status.chat_profiles?.[model.value] !== undefined;
+    const chat = chatProfile();
+    const profile = serverParamsEditor?.profile() || 'off';
+    const active = worker?.effective_options?.optimization || worker?.loaded_params?.optimization || 'off';
+    const compatible = chat && chat.split('+').every(key => selected?.optimizations?.includes(key));
+    const match = compatible && profile !== chat && !ssd.checked;
+    $('match').hidden = !match || loading;
+    $('match').disabled = changing;
+    $('load').hidden = loading;
+    $('cancel').hidden = !loading;
+    $('cancel').disabled = changing;
+    $('cancel').onclick = loading ? () => cancelLoad(worker) : null;
+    const labels = value => window.LMengineParams.profileLabels(value).join(' + ') || 'Off';
+    let note = '';
+    if (busy.has('cancel')) note = 'Cancelling load…';
+    else if (busy.has('load')) note = 'Preparing model…';
+    else if (loading) note = 'Loading into RAM' + (worker.load_progress?.total
+      ? ' · ' + Math.floor(100 * worker.load_progress.done / worker.load_progress.total) + '%' : '…');
+    else if (match && inChat) note = 'Chat has ' + labels(chat) + ' in RAM. Match it to share weights or eject it in Chat first.';
+    else if (worker?.model_status === 'ready') note = 'Active optimizations · ' + labels(active) +
+      (active === profile ? '' : '. Apply model settings to use your changes.');
+    else if (match) note = 'Chat optimizations · ' + labels(chat);
+    else if (profile !== 'off') note = 'Selected · ' + labels(profile);
+    $('load-note').textContent = note;
+  }
   function render() {
     if (!status) return;
     const running = !!status.running;
-    const changing = busy.has('start') || busy.has('stop') || busy.has('unload');
+    const changing = busy.size > 0;
     $('state').textContent = running ? 'Running' : 'Stopped';
     $('state').classList.toggle('active', running);
     if (document.activeElement !== port && !port.dataset.edited) port.value = status.port || 1234;
@@ -270,9 +311,11 @@
     $('compatibility').textContent = selected?.reason || ''; $('compatibility').hidden = !selected?.reason;
     const inUse = status.scheduler && [...status.scheduler.running, ...status.scheduler.waiting]
       .some(r => r.scope === 'server' && r.model === model.value);
-    $('load').textContent = worker ? 'Apply model settings' : inChat ? 'Use loaded model' : workers.length ? 'Load second model' : 'Load model';
+    renderLoadActions(selected, worker, changing);
+    $('load').textContent = busy.has('load') ? 'Loading…' :
+      worker ? 'Apply model settings' : inChat ? 'Use loaded model' : workers.length ? 'Load second model' : 'Load model';
     $('load').disabled = !selected || selected.available === false || !running || (!worker && full) ||
-      worker?.model_status === 'loading' || inUse || busy.has('load') || changing;
+      worker?.model_status === 'loading' || inUse || changing;
     $('copy-url').disabled = !status.base_url; $('copy-model').disabled = !model.value;
     if (errorSource === 'status') showError('');
   }
@@ -283,7 +326,7 @@
     catch (error) { if (seq >= lastApplied && errorSource !== 'action') showError(error.message, 'status'); }
   }
   async function action(name, data) {
-    if (busy.has(name) || busy.has('start') || busy.has('stop') || busy.has('unload')) return false;
+    if (busy.size) return false;
     busy.add(name); showError(''); render();
     const seq = ++requestSeq;
     let ok = false;

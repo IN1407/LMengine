@@ -221,8 +221,8 @@ Chat and **Local server**. Hardware and optimization settings stay local to
 each model. Reusing a variant keeps its existing settings.
 
 **Answer quality is experimental.** Ordinary checkpoints received no feedback
-training. Replies can be wrong, repetitive or empty. See the [adapter matrix,
-measurements and known failures](docs/variant-validation.md) before relying on
+training. Replies can be wrong, repetitive or empty. Check the
+[runtime limits](docs/runtime-validation.md#runtime-boundaries) before relying on
 the output. The preview explains unsupported selections. Loop and Coconut
 require SSD offload and optimization profiles off. GGUF requires the Rust
 worker, F16 KV cache and no context shifting. MLX uses full-precision KV state.
@@ -233,7 +233,11 @@ Choose the original model, turn off SSD offload and open **Optimize** in Chat.
 Check any compatible options. Chat saves them per model and applies them on
 the next request. In **Local server**, choose the options under **Server
 optimization**, then click **Load model** or **Apply model settings**.
-Match the selections and other load settings to share one copy of the weights.
+The server shows the active choices beside the button. If Chat is already
+loading or running the model, Local server defaults to those optimizations
+unless you saved a server preference. **Use Chat optimizations** copies the
+choices without changing server sampling, prompts or tool definitions.
+Match the other load settings to share one copy of the weights.
 Selection order does not matter. **Clear all** restores the default, Off.
 
 **N-gram drafting** and **Tuned prefill** can run together with either **Q8 KV
@@ -256,8 +260,7 @@ with this worker. These are optional techniques adapted from the
 | BasinKV · CUDA | Specialized external CUDA server for one supported hardware and checkpoint configuration. Local tests cover the launch checks only. |
 
 Drafting doubled decode speed on one repeated-text workload and slowed down
-others. See [paired measurements and tradeoffs](docs/optimization-results.md)
-and [BasinKV prerequisites](docs/runtime-validation.md#optional-betelgeuse-server).
+others. See [BasinKV prerequisites](docs/runtime-validation.md#optional-betelgeuse-server).
 
 ## Download and select models
 
@@ -430,6 +433,10 @@ Simultaneous loads also share one startup. Each request has its own messages,
 generation state and KV context. API clients send their history with each turn.
 Different conversations can use different sampling settings and token limits.
 
+Use **Cancel** beside the Chat progress bar or in **Local server** to stop
+loading for that session. Other sessions can finish loading the same weights.
+**Cancel loading** in Parameters stops the reload and keeps the saved settings.
+
 Use matching load settings, including hardware placement and optimization.
 A fixed-size worker can serve a smaller context. For a larger one, release it
 in the other panel before reloading. MLX grows KV memory on demand up to each
@@ -548,6 +555,9 @@ Larger-than-RAM MoE generation has not been validated here.
 - [InferSSD setup and limits](docs/ssd-offload.md)
 
 ## Development and tests
+
+The Python test suite and validation scripts are local to development
+checkouts. The following commands require a local `tests/` directory.
 
 ```sh
 uv pip install --python .venv/bin/python -r requirements-dev.txt

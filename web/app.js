@@ -109,7 +109,11 @@ function bytes(n) {
 }
 let chatParamsEditor = null;
 let ejecting = false, loadTimer, runtimeRevision = 0;
-const awaitingResponse = new Set();
+const awaitingResponse = new Map();
+function watchLoad(model, controller) {
+  awaitingResponse.set(controller, model);
+  if (awaitingResponse.size === 1) loadTimer = setTimeout(trackLoad, 120);
+}
 function showWorker() {
   const panel = $("chat-worker"), bar = $("load-progress"), eject = $("eject-model");
   const loading = inventory.workers?.filter(w => w.status === "loading") || [];
@@ -120,6 +124,18 @@ function showWorker() {
   panel.hidden = !model || inventory.unreachable || !["loading","ready"].includes(worker.status);
   if (panel.hidden) return;
   const pending = worker.status === "loading";
+  const cancel = $("cancel-load");
+  const active = running.get(current().id);
+  const controller = pending && (awaitingResponse.get(active) === model ? active :
+    [...awaitingResponse.keys()].find(c => awaitingResponse.get(c) === model));
+  cancel.hidden = !controller;
+  cancel.disabled = !controller || controller.signal.aborted;
+  cancel.title = worker.shared ? "Cancel this request. Other sessions keep loading." : "Cancel loading " + modelName(model);
+  cancel.onclick = () => {
+    if (awaitingResponse.get(controller) !== model) return;
+    cancel.disabled = true;
+    controller.abort();
+  };
   panel.dataset.loading = String(pending);
   const progress = worker.load_progress;
   $("worker-name").textContent = $("worker-name").title = modelName(model);
@@ -662,11 +678,10 @@ async function send() {
       reply.imagePrompt = window.LMengineAttachments.describe(messages, chat.messages);
     }
     const sentAt = performance.now();
-    awaitingResponse.add(chat.id);
-    if (awaitingResponse.size === 1) loadTimer = setTimeout(trackLoad, 120);
+    watchLoad(model, controller);
     const response=await fetch("/v1/chat/completions",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({model,messages,use_ssd,ram_budget_gb,include_raw:true,stream:true,stream_options:{include_usage:true},...modelParams}),signal:controller.signal});
-    awaitingResponse.delete(chat.id);
+    awaitingResponse.delete(controller);
     poll();
     if (!response.ok) {
       const detail=await response.text();
@@ -707,7 +722,7 @@ async function send() {
     if (controller.signal.aborted) reply.stopped=true;
     else { reply.error=error.message || "Generation failed"; if (state.active === chat.id) notice(reply.error); }
   } finally {
-    awaitingResponse.delete(chat.id);
+    awaitingResponse.delete(controller);
     delete reply.pending;
     running.delete(chat.id); chat.updated=Date.now();
     if (state.active === chat.id) { renderMessages(); telemetry(); }
@@ -725,6 +740,11 @@ function syncParamsDialogModel() {
 if (window.LMengineParams && $("chat-params-mount")) {
   chatParamsEditor = window.LMengineParams.createEditor($("chat-params-mount"), {
     scope: "chat",
+    onReload: watchLoad,
+    onReloadEnd: controller => {
+      awaitingResponse.delete(controller);
+      poll();
+    },
     getExtraParams: () => {
       const chat = current();
       const eligible = Boolean(inventory.models.find(m => m.id === chat.model)?.ssd?.eligibleMoE);

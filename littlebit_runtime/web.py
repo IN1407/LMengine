@@ -636,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("ram_budget_gb") if "ram_budget_gb" in body else None,
                     params=body.get("params"),
                 )
+            elif action == "cancel":
+                service.cancel_load(body.get("model"), body.get("load_id"))
             elif action == "unload":
                 if "model" in body and not isinstance(body["model"], str):
                     raise ValueError("model must be a string")
@@ -801,10 +803,12 @@ class Handler(BaseHTTPRequestHandler):
                     use_ssd = bool(saved.get("use_ssd", False))
                     ram_budget_gb = saved.get("ram_budget_gb") if use_ssd else None
                     load_opts = engine.load_options(model, saved)
-                    if load_opts:
-                        engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb, load_options=load_opts)
-                    else:
-                        engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb)
+                    engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
+                                  load_options=load_opts, cancelled=self.disconnected)
+                except ValueError:
+                    if self.disconnected():
+                        return
+                    raise
                 finally:
                     engine.lock.release()
             return self.reply(200, {

@@ -54,8 +54,7 @@ choose the source and click **Create model**. Loop reuses decoder weights with
 independent cache state at the same positions. Coconut adds continuous
 positions after the prompt. When selected together, Loop also applies to
 those positions. These operations on ordinary models require no text markers.
-For trained marker protocols use the commands below. See the [controls](../README.md#inference-modes),
-[variant compatibility and test results](variant-validation.md) and
+For trained marker protocols use the commands below. See the [controls](../README.md#inference-modes) and
 [previous measurements](runtime-validation.md#combined-mode-example).
 
 The described vector feedback matches [Coconut](https://arxiv.org/abs/2412.06769): a final normalized hidden vector becomes the next input embedding, retaining the cache and advancing the position. Useful reasoning requires latent-trained weights. The loop on ordinary weights does not establish improved reasoning.
@@ -85,6 +84,8 @@ The official **Ouro-1.4B** checkpoint was downloaded separately for local valida
 ```
 
 ## Verification and licenses
+
+These commands require the local development test suite in `tests/`.
 
 ```sh
 uv pip install --python .venv/bin/python -r requirements-dev.txt

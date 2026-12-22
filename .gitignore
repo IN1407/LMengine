@@ -1,6 +1,20 @@
 /.venv/
 /build/
 /log.txt
+# Local chat history and exported conversations
+chats/
+conversations/
+.chats/
+chats.json*
+chat.json*
+chat-history.json*
+chat_history.json*
+conversations.json*
+littlebit.conversations.*
+*.chat.json
+chats.db*
+chats.sqlite*
+
 /models/
 /LittleBit/
 /llama.cpp/

@@ -61,13 +61,14 @@
 #worker-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 #worker-size { margin-left:auto; font-variant-numeric:tabular-nums; color:#c2d9ee; white-space:nowrap }
 #load-progress, .server-worker progress { display:block; margin:5px 0 0; width:100%; height:7px; accent-color:#64c3ff }
-#eject-model { gap:5px; padding:6px 10px; font-size:12px; border:1px solid #385573; border-radius:8px; color:#d2e8ff; background:#15283f }
+#cancel-load, #eject-model { gap:5px; padding:6px 10px; font-size:12px; border:1px solid #385573; border-radius:8px; color:#d2e8ff; background:#15283f }
 #eject-model svg { width:15px; height:15px }
-#eject-model:enabled:hover { background:#213e5e; border-color:#67b8f3 }
-#eject-model:disabled { opacity:.55; cursor:default }
+#cancel-load:enabled:hover, #eject-model:enabled:hover { background:#213e5e; border-color:#67b8f3 }
+#cancel-load:disabled, #eject-model:disabled { opacity:.55; cursor:default }
 @media(max-width:530px) {
   #worker-size { font-size:11px }
-  .worker-line { gap:5px }
+  .worker-line { gap:5px; flex-wrap:wrap }
+  #worker-name { flex-basis:100%; order:1 }
 }
 #packing-job { margin-top:9px; padding:9px 12px; border-radius:9px; background:#0e2238; color:#bddcfb }
 #packing-stage { flex:0 1 auto }
