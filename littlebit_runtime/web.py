@@ -76,8 +76,12 @@ class Model:
     variant_mode: str | None = None
     overlay: Path | None = None
     trained_passes: int | None = None
+    littlebit_percent: int | None = None
+    retrained: Path | None = None
+    epochs: int = 0
 
     def describe(self):
+        from .retrain import unavailable
         reason = modes.unsupported_reason(self)
         profiles = ["off"]
         if self.backend == "mlx" and apple.supported(self):
@@ -93,6 +97,8 @@ class Model:
                 "optimizations": profiles, "features": variants.features(self), "vision": vision.available(self),
                 "chat_format": chat_format.display_profile(self),
                 "variant_mode": self.variant_mode, "source_id": self.source_id,
+                "littlebit_percent": self.littlebit_percent,
+                "retrain_reason": unavailable(self), "epochs": self.epochs,
                 "trained_passes": self.trained_passes, "base_name":variants.base_name(self),
                 "available": self.available, "reason": self.reason, "native_context": self.native_context}
 
@@ -173,7 +179,7 @@ def discover(directory, native_backend, *, external=False):
             kind = "based"
         littlebit = (path / "littlebit_config.json").is_file() or data.get("quant_mod") == "LittleBitLinear"
         quant = data.get("quantization")
-        mlx = hub_manifest(path, directory).get("format") == "mlx" or (
+        mlx = data.get("lmengine_format") == "mlx" or hub_manifest(path, directory).get("format") == "mlx" or (
             isinstance(quant, dict) and "bits" in quant and "group_size" in quant)
         coconut = path / "coconut_config.json"
         prefix, backend = "transformers", "hf-" + device
@@ -302,7 +308,7 @@ class Worker:
                 command += ["--prefill-step-size", str(step)]
             if self.load_options.get("kv_bits") is not None:
                 command += ["--kv-bits", str(self.load_options["kv_bits"])]
-        elif model.backend == "mlx" and (self.plan.mode != "off" or model.overlay or model.architecture in modes.QWEN4):
+        elif model.backend == "mlx" and (self.plan.mode != "off" or model.overlay or model.retrained or model.architecture in modes.QWEN4):
             command = [sys.executable, str(ROOT / "littlebit_runtime/cli.py"), "reference-server",
                        "--model", str(model.path), "--architecture", "mlx", "--alias", model.id,
                        "--ctx-size", str(ctx), *self.plan.args(), *addr,
@@ -361,6 +367,8 @@ class Worker:
                        "-c", str(ctx), *flags, *addr]
         if model.overlay:
             command += ["--overlay", str(model.overlay)]
+        if model.retrained:
+            command += ["--retrained", str(model.retrained)]
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         env={**os.environ, "LITTLEBIT_REPORT_MEMORY": "1", "NO_COLOR": "1"},
                                         text=True, errors="replace", start_new_session=True)
@@ -401,8 +409,15 @@ class Worker:
                 conn.request("GET", "/health" if vision_worker else "/v1/models" if self.model.backend == "mlx" else "/health")
                 result = conn.getresponse()
                 ready = result.status == 200
-                if vision_worker:
-                    ready = ready and json.loads(result.read()).get("model_ready", False)
+                if vision_worker and ready:
+                    # MLX-VLM keeps serving /health with HTTP 200 even when
+                    # its background model preload has already failed.
+                    health = json.loads(result.read())
+                    failure = (health.get("preload_failures") or {}).get("text_generation")
+                    if failure:
+                        reason = failure.get("error") if isinstance(failure, dict) else failure
+                        raise ValueError(f"Could not load {self.model.name}. {reason or 'Model preload failed.'}")
+                    ready = health.get("model_ready", False)
                 if ready and (self.model.backend != "mlx" or self.model_bytes is not None):
                     self.state = "ready"
                     return
@@ -428,6 +443,21 @@ class Worker:
                 else:
                     self.process.kill()
                 self.process.wait()
+
+
+def chat_storage(model, saved, body):
+    """Use the same per-conversation offload settings for preload and first send."""
+    use_ssd = body["use_ssd"] if "use_ssd" in body and body["use_ssd"] is not None else bool(saved.get("use_ssd", False))
+    if type(use_ssd) is not bool:
+        raise ValueError("use_ssd must be a boolean")
+    if use_ssd and not (model.ssd or {}).get("eligibleMoE"):
+        raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
+    raw_budget = body.get("ram_budget_gb") if "ram_budget_gb" in body else saved.get("ram_budget_gb")
+    ram_budget_gb = raw_budget if use_ssd else None
+    if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
+            not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
+        raise ValueError("ram_budget_gb must be between 2 and 1024 GiB")
+    return use_ssd, ram_budget_gb
 
 
 class WorkerSlot:
@@ -580,6 +610,23 @@ class Engine(WorkerSlot):
             return available(next((m.backend for m in self.library.values() if m.id.startswith("gguf/")), "auto"))
         except (ImportError, OSError, ValueError):
             return False
+
+    def load_chat(self, model_id, body, cancelled):
+        """Warm the persistent chat slot without creating a conversation or generating tokens."""
+        with self.scheduler.changed:
+            model = self.library.get(model_id) if isinstance(model_id, str) else None
+            if model is None:
+                raise ValueError("Select an available local model.")
+            if any(slot.lock.locked() for slot in self.scheduler.chat) or not self.lock.acquire(blocking=False):
+                raise SchedulingError("Another reply or load is in progress. Try again when it finishes.", 409)
+        try:
+            saved = self.settings.get_model_params("chat", model_id)
+            use_ssd, budget = chat_storage(model, saved, body)
+            modes.validate_load(model, saved, use_ssd)
+            self.select(model, use_ssd=use_ssd, ram_budget_gb=budget,
+                        load_options=self.load_options(model, saved), cancelled=cancelled)
+        finally:
+            self.lock.release()
 
     def eject_chat(self, model_id):
         # Releasing the primary lease leaves any API lease intact.
@@ -793,24 +840,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise ValueError("Unknown settings action")
             if body.get("apply") is True and scope == "chat" and model_id in engine.library:
-                model = engine.library[model_id]
-                with engine.scheduler.changed:
-                    busy = any(slot.lock.locked() for slot in engine.scheduler.chat)
-                    acquired = not busy and engine.lock.acquire(blocking=False)
-                if not acquired:
-                    return self.reply(409, {"error": {"message": "Another reply is in progress. Reload when it finishes."}})
                 try:
-                    use_ssd = bool(saved.get("use_ssd", False))
-                    ram_budget_gb = saved.get("ram_budget_gb") if use_ssd else None
-                    load_opts = engine.load_options(model, saved)
-                    engine.select(model, use_ssd=use_ssd, ram_budget_gb=ram_budget_gb,
-                                  load_options=load_opts, cancelled=self.disconnected)
+                    engine.load_chat(model_id, {}, self.disconnected)
+                except SchedulingError as error:
+                    return self.reply(error.status, {"error": {"message": str(error)}})
                 except ValueError:
                     if self.disconnected():
                         return
                     raise
-                finally:
-                    engine.lock.release()
             return self.reply(200, {
                 "scope": scope, "model": model_id, "params": saved,
                 "settings": engine.settings.snapshot(),
@@ -871,6 +908,17 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.engine.chat_status())
         elif path in ("/api/littlebit", "/api/variants"):
             self.reply(200, self.server.engine.packing.status())
+        elif path == "/api/variants/log":
+            query = parse_qs(route.query)
+            try:
+                log = self.server.engine.packing.training_log(
+                    query.get("job_id", [""])[0], int(query.get("after", ["0"])[0])
+                )
+            except ValueError:
+                return self.reply(400, {"error": {"message": "Invalid training log position."}})
+            if log is None:
+                return self.reply(404, {"error": {"message": "This training log is no longer available."}})
+            self.reply(200, log)
         elif path == "/api/folders":
             self.reply(200, self.server.engine.folder_status())
         elif path == "/api/settings":
@@ -916,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413, {"error": {"message": str(error)}})
             except (ValueError, TypeError) as error:
                 return self.reply(400, {"error": {"message": str(error)}})
-        if self.path in ("/api/chat/eject", "/api/littlebit", "/api/variants", "/api/folders", "/api/hub/download", "/api/hub/cancel", "/api/settings",
+        if self.path in ("/api/chat/load", "/api/chat/eject", "/api/models/delete", "/api/littlebit", "/api/variants", "/api/folders", "/api/hub/download", "/api/hub/cancel", "/api/settings",
                          "/api/presets", "/api/presets/apply", "/api/presets/delete") or self.path.startswith("/api/server/"):
             try:
                 body = self._read_json_body(65536, "Control request")
@@ -924,12 +972,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(413, {"error": {"message": str(error)}})
             except (ValueError, TypeError):
                 return self.reply(400, {"error": {"message": "Expected a valid JSON request"}})
-            if self.path == "/api/chat/eject":
+            if self.path in ("/api/chat/load", "/api/chat/eject", "/api/models/delete"):
                 try:
                     engine = self.server.engine
-                    engine.eject_chat(body.get("model") if isinstance(body, dict) else None)
+                    if not isinstance(body, dict):
+                        raise ValueError("Expected a model request.")
+                    if self.path == "/api/models/delete":
+                        from .model_removal import remove_model
+                        return self.reply(200, remove_model(engine, body))
+                    if self.path == "/api/chat/load":
+                        engine.load_chat(body.get("model"), body, self.disconnected)
+                    else:
+                        engine.eject_chat(body.get("model"))
                     return self.reply(200, engine.chat_status())
-                except ValueError as error:
+                except (ValueError, RuntimeError, OSError) as error:
+                    if self.disconnected():
+                        return
                     return self.reply(400, {"error": {"message": str(error)}})
                 except SchedulingError as error:
                     return self.reply(error.status, {"error": {"message": str(error)}})
@@ -938,18 +996,25 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(body, dict):
                         raise ValueError("Expected a model request.")
                     jobs = self.server.engine.packing
+                    percent = body.get("littlebit_percent")
                     action = body.get("action", "start")
                     if action == "cancel":
                         job = jobs.cancel(body.get("job_id"))
                     elif action == "preview" and self.path == "/api/variants":
-                        job = jobs.preview(body.get("model"), body.get("features"))
+                        job = jobs.preview(body.get("model"), body.get("features"), percent)
+                    elif action == "retrain" and self.path == "/api/variants":
+                        job = jobs.retrain(body.get("model"), body.get("epochs"))
+                    elif action == "conversion_options" and self.path == "/api/variants":
+                        job = jobs.conversion_options(body.get("model"))
+                    elif action == "convert" and self.path == "/api/variants":
+                        job = jobs.convert(body.get("model"), body.get("format"), body.get("precision"))
                     elif action == "start":
                         if self.path == "/api/variants":
                             if not isinstance(body.get("features"), list):
                                 raise ValueError("Choose one or more features.")
-                            job = jobs.start(body.get("model"), body["features"])
+                            job = jobs.start(body.get("model"), body["features"], percent)
                         else:
-                            job = jobs.start(body.get("model"))
+                            job = jobs.start(body.get("model"), littlebit_percent=percent)
                     else:
                         raise ValueError("Unknown model action.")
                     return self.reply(200, job)
@@ -959,6 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     if not isinstance(body, dict):
                         raise ValueError("Expected a folder action.")
+                    if body == {"action": "open"}:
+                        self.server.engine.folders.open_primary()
+                        return self.reply(200, {"opened": True})
                     return self.reply(200, self.server.engine.folder_status(body))
                 except (OSError, RuntimeError, ValueError) as exc:
                     return self.reply(400, {"error":{"message":str(exc)}})
@@ -1070,16 +1138,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError(model.reason or "This checkpoint is unavailable")
             settings_store = getattr(engine, "settings", None)
             saved = settings_store.get_model_params("chat", model.id) if (scope == "chat" and settings_store) else {}
-            use_ssd = body["use_ssd"] if "use_ssd" in body and body["use_ssd"] is not None else bool(saved.get("use_ssd", False))
-            if type(use_ssd) is not bool:
-                raise ValueError("use_ssd must be a boolean")
-            if use_ssd and not (model.ssd or {}).get("eligibleMoE"):
-                raise ValueError("InferSSD requires a supported routed-expert MoE GGUF; this model is ineligible")
-            raw_budget = body.get("ram_budget_gb") if "ram_budget_gb" in body else saved.get("ram_budget_gb")
-            ram_budget_gb = raw_budget if use_ssd else None
-            if ram_budget_gb is not None and (type(ram_budget_gb) not in (int, float) or
-                    not math.isfinite(ram_budget_gb) or not 2 <= ram_budget_gb <= 1024):
-                raise ValueError("ram_budget_gb must be between 2 and 1024 GiB")
+            use_ssd, ram_budget_gb = chat_storage(model, saved, body)
             can_see = vision.available(model) and saved.get("optimization", "off") == "off"
             messages = chat_format.template_messages(model, body.get("messages"), allow_images=can_see)
             tool_options = tool_calls.tool_options(body)
@@ -1112,6 +1171,8 @@ class Handler(BaseHTTPRequestHandler):
                 if max_input and max_output > 0:
                     tokens = max_input + max_output
             with engine.scheduler.schedule(model.id, self.disconnected, target=target, tokens=tokens) as slot:
+                if target is None and engine.library.get(model.id) != model:
+                    raise SchedulingError("The selected model changed. Refresh the model list.", 409)
                 if target is not None and (target.worker is not loaded_worker or
                         target.closing.is_set() or loaded_worker.process.poll() is not None):
                     raise SchedulingError("This model is no longer loaded.")
@@ -1303,8 +1364,11 @@ def main(argv):
     args = parser.parse_args(argv)
     if not args.models_dir.is_dir() or (args.ctx_size is not None and args.ctx_size < 1):
         parser.error("Supply an existing models directory and a positive context length")
-    engine = Engine(args.models_dir.resolve(), args.backend, args.ctx_size)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    serve(Engine(args.models_dir.resolve(), args.backend, args.ctx_size), args.port)
+
+
+def serve(engine, port):
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         server.engine = engine
         print(f"LMengine: http://127.0.0.1:{server.server_port} ({len(engine.library)} models)", flush=True)
         def terminate(signum, frame):

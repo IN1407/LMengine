@@ -273,6 +273,8 @@ class LocalServer:
             with self._state:
                 if self.server is None or self.owner.closing.is_set():
                     raise ServerError("Start the local server first", 409)
+                if self.owner.library.get(model_id) != model:
+                    raise ServerError("The selected model changed. Refresh the model list.", 409)
                 slot = self._slots.get(model_id)
                 if slot and (slot.lock.locked() or self.owner.scheduler.busy(slot)):
                     raise ServerError("This model is busy. Finish its requests or unload it first.", 409)

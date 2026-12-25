@@ -16,8 +16,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import deque
+from itertools import islice
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,40 +31,50 @@ EXPERIMENT = (
 )
 
 
-def middle_layers(depth):
-    """Keep the input and output layers intact on normal-size decoders."""
-    if depth < 8:
+def middle_layers(depth, percent=None):
+    """Select central layers, preserving the old default when coverage is omitted."""
+    if not percent and depth < 8:
         return None
-    count = (depth + 7) // 8
+    count = max(1, depth * percent // 100) if percent else (depth + 7) // 8
     start = (depth - count) // 2
     return range(start, start + count)
 
 
-def gguf_targets(reader):
+def gguf_targets(reader, percent=None):
     names = {tensor.name for tensor in reader.tensors if PROJECTION.fullmatch(tensor.name)}
     depth = 1 + max((int(name.split(".")[1]) for name in names), default=-1)
-    layers = middle_layers(depth)
+    layers = middle_layers(depth, percent)
     if layers is None:
         return names
+    if percent:
+        return {name for name in names if int(name.split(".")[1]) in layers}
     return names.intersection(f"blk.{i}.ffn_up.weight" for i in layers)
 
 
 def describe(model):
     from .convert import PACKED_ARCHES
+    from .modes import QWEN4
 
     is_gguf = model.id.startswith("gguf/")
+    coverage = "routed" if model.architecture in QWEN4 else "projections"
     if getattr(model, "overlay", None):
-        return {"action": "use", "experimental": True, "reason": "Using packed LittleBit projections."}
+        return {
+            "action": "use",
+            "coverage": coverage,
+            "experimental": True,
+            "reason": "Change coverage to create a separate variant from the original weights.",
+        }
     if not is_gguf and model.available and not model.littlebit:
         from .overlays import supported
 
         if supported(model):
             return {
                 "action": "overlay",
+                "coverage": coverage,
                 "experimental": True,
                 "reason": (
-                    "Pack the shared experts only. Attention and routed experts retain their original weights."
-                    if model.architecture.startswith("qwen4")
+                    "Pack shared experts and optionally include routed experts. Attention stays unchanged."
+                    if coverage == "routed"
                     else "Pack selected projections and share the remaining original weights."
                 ),
             }
@@ -97,7 +109,7 @@ def describe(model):
     ):
         reason = "Use local safetensors weights for one-click initialization."
     else:
-        return {"action": "initialize", "experimental": True, "reason": EXPERIMENT}
+        return {"action": "initialize", "coverage": "layers", "experimental": True, "reason": EXPERIMENT}
     return {"action": "unavailable", "reason": reason}
 
 
@@ -133,7 +145,7 @@ def _fingerprint(path, action):
     return digest.hexdigest()
 
 
-def estimate_gguf(model):
+def estimate_gguf(model, percent=None):
     if model.path.is_dir():
         size = sum(p.stat().st_size for p in model.path.glob("*.safetensors"))
         return max(size, 1), size * 2
@@ -141,7 +153,7 @@ def estimate_gguf(model):
 
     size, largest = 0, 0
     reader = gguf.GGUFReader(model.path)
-    targets = gguf_targets(reader)
+    targets = gguf_targets(reader, percent)
     for tensor in reader.tensors:
         if tensor.name in targets:
             columns, rows = map(int, tensor.shape)
@@ -166,6 +178,8 @@ class PackingJobs:
         self.owner = owner
         self.lock = threading.RLock()
         self.job = {"status": "idle"}
+        self._lines = deque(maxlen=4096)
+        self._cursor = 0
         self.cancelled = threading.Event()
         self.thread = self.process = None
 
@@ -173,7 +187,26 @@ class PackingJobs:
         with self.lock:
             return dict(self.job)
 
-    def _plan(self, ident, requested):
+    def _log(self, message):
+        """Append under the job lock. Keep worker output out of inventory polls."""
+        for line in message.splitlines():
+            line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).rstrip()
+            if line:
+                self._lines.append(f"[{time.strftime('%H:%M:%S')}] {line[:1024]}")
+                self._cursor += 1
+
+    def training_log(self, job_id, after=0):
+        with self.lock:
+            if not (self.job.get("retraining") or self.job.get("converting")) or self.job["job_id"] != job_id:
+                return None
+            if not 0 <= after <= self._cursor:
+                raise ValueError("Invalid training log position.")
+            first = self._cursor - len(self._lines)
+            lines = list(islice(self._lines, max(0, after - first), None))
+            return dict(status=self.job["status"], processed=self.job["processed"], total=self.job["total"],
+                        lines=lines, cursor=self._cursor, skipped=max(0, first - after))
+
+    def _plan(self, ident, requested, littlebit_percent=None):
         from dataclasses import replace
 
         from . import modes, variants
@@ -182,16 +215,39 @@ class PackingJobs:
         model = library.get(ident) if isinstance(ident, str) else None
         if model is None:
             raise ValueError("Select a model in this library.")
+        if model.retrained:
+            raise ValueError("Choose the source variant to change features, or use Retrain to continue.")
         base = library[model.source_id] if model.source_id else model
         info = describe(base)
+        percent = model.littlebit_percent
+        if littlebit_percent is not None:
+            if not info.get("coverage") or (requested is not None and "littlebit" not in requested):
+                raise ValueError("Select LittleBit on an original model to adjust coverage.")
+            # An omitted value inherits the selected variant. An explicit
+            # default must resolve to the original, unsuffixed recipe.
+            default = 100 if info["coverage"] == "projections" else 0
+            if littlebit_percent == 0 and default == 100:
+                raise ValueError("Choose at least 1% projection coverage.")
+            percent = None if littlebit_percent == default else littlebit_percent
         if requested is None and info["action"] == "export":
             result = dict(added=[], already=["littlebit"], features=["littlebit"])
             pack = True
         else:
             result = variants.select(model, ["littlebit"] if requested is None else requested)
+            if model.overlay and percent != model.littlebit_percent:
+                result["already"].remove("littlebit")
+                result["added"].append("littlebit")
             pack = "littlebit" in result["added"]
-        result.update(model=ident, reused=False, estimated_bytes=0)
+        result.update(model=ident, reused=False, estimated_bytes=0, littlebit_percent=percent)
         target = result["features"]
+        suffix = variants.level_suffix(percent)
+        result["output_name"] = variants.base_name(base) + "-" + "-".join(target) + suffix
+        if info["action"] == "overlay" and (pack or "littlebit" in result["already"]):
+            from .overlays import projection_plan
+
+            plan = projection_plan(base.path, percent, mlx=base.backend == "mlx")
+            estimate_bytes, peak = plan.pop("estimated_bytes"), plan.pop("peak")
+            result.update(plan)
         if not result["added"] and not pack:
             return (
                 dict(result, output=ident, reused=True, experimental=info.get("experimental", False)),
@@ -203,11 +259,11 @@ class PackingJobs:
         stamp = variants.fingerprint(base)
         action = info["action"] if pack else None
         if action == "overlay":
-            cached = variants.overlay_path(self.owner.directory, stamp)
+            cached = variants.overlay_path(self.owner.directory, stamp, percent)
             if cached.exists():
                 from .overlays import validate
 
-                validate(cached, stamp)
+                validate(cached, cached.stem)
                 action = None
         if action in ("initialize", "export"):
             if len(target) > 1:
@@ -222,8 +278,9 @@ class PackingJobs:
             directory = self.owner.directory / "LittleBit"
             if directory.is_symlink() or directory.resolve() != directory:
                 raise ValueError("LittleBit output must be a local directory inside the primary library.")
-            dest = directory / f"{name}-{fingerprint[:16]}"
-            filename = f"{label}-littlebit.gguf"
+            dest = directory / f"{name}-{fingerprint[:16]}{suffix}"
+            filename = f"{label}{suffix}-littlebit.gguf"
+            result["output_name"] = f"{label}{suffix}-" + "-".join(target)
             if dest.is_symlink():
                 raise ValueError("Cannot reuse linked conversion output.")
             if dest.exists():
@@ -237,6 +294,8 @@ class PackingJobs:
                 if (
                     not isinstance(saved, dict)
                     or saved.get("source") != fingerprint
+                    or saved.get("littlebit_percent") != percent
+                    or (percent and saved.get("name") != filename)
                     or saved.get("name") not in (filename, legacy, f"{name}-littlebit.gguf")
                 ):
                     raise ValueError("Invalid packed model manifest.")
@@ -254,18 +313,25 @@ class PackingJobs:
                 stamp = variants.fingerprint(base)
         if not action:
             for item in library.values():
-                if (item.source_id or item.id) == base.id and variants.features(item) == target:
+                if (
+                    not item.retrained
+                    and (item.source_id or item.id) == base.id
+                    and variants.features(item) == target
+                    and item.littlebit_percent == (None if base.littlebit else percent)
+                ):
                     return dict(result, output=item.id, reused=True), base, None
             return result, base, (None, stamp, None, None)
         if action == "overlay":
-            from .overlays import estimate
-
             filename, dest, fingerprint = cached.name, cached.parent, stamp
-            estimate_bytes, peak = estimate(base.path)
         else:
-            estimate_bytes, peak = estimate_gguf(base)
+            estimate_bytes, peak = estimate_gguf(base, percent)
+            if base.path.is_file():
+                result["estimated_savings_bytes"] = base.path.stat().st_size - estimate_bytes
         result.update(estimated_bytes=estimate_bytes, experimental=info["experimental"])
-        if shutil.disk_usage(self.owner.directory).free < 2 * estimate_bytes + 32 * 2**20:
+        # Overlay publication hard-links the staged file. GGUF also uses
+        # a temporary tensor file during serialization.
+        required = estimate_bytes if action == "overlay" else 2 * estimate_bytes
+        if shutil.disk_usage(self.owner.directory).free < required + 32 * 2**20:
             raise ValueError("Insufficient disk space for conversion and staging.")
         from .runtime_core import memory_mib
 
@@ -274,33 +340,50 @@ class PackingJobs:
             raise ValueError("Insufficient physical memory to factor the largest projection.")
         return result, base, (action, fingerprint, dest, filename)
 
-    def preview(self, ident, requested):
+    def preview(self, ident, requested, littlebit_percent=None):
         if requested is None:
             raise ValueError("Select at least one feature.")
-        return self._plan(ident, requested)[0]
+        self._validate_percent(littlebit_percent)
+        return self._plan(ident, requested, littlebit_percent)[0]
 
-    def start(self, ident, requested=None):
+    @staticmethod
+    def _validate_percent(value):
+        if value is not None and (type(value) is not int or not 0 <= value <= 100):
+            raise ValueError("LittleBit coverage must be a whole percentage from 0 to 100.")
+
+    def start(self, ident, requested=None, littlebit_percent=None):
         from . import variants
 
+        self._validate_percent(littlebit_percent)
         with self.lock:
             if self.owner.closing.is_set():
                 raise ValueError("The library is closing.")
             if self.job["status"] == "running":
                 keys = ["littlebit"] if requested is None else requested
                 if (
-                    self.job["model"] == ident
+                    not self.job.get("retraining")
+                    and not self.job.get("converting")
+                    and self.job["model"] == ident
+                    and self.job["requested_percent"] == littlebit_percent
                     and isinstance(keys, list)
                     and all(k in variants.FEATURES for k in keys)
                     and set(keys) == set(self.job["requested"])
                 ):
                     return dict(self.job)
                 raise ValueError("Finish or cancel the current conversion first.")
-            result, base, work = self._plan(ident, requested)
+            result, base, work = self._plan(ident, requested, littlebit_percent)
             result["job_id"] = uuid.uuid4().hex
+            result["requested_percent"] = littlebit_percent
             result["requested"] = ["littlebit"] if requested is None else requested
             if work is None or work[0] is None:
                 if work:
-                    result["output"] = variants.publish(self.owner, base, result["features"], work[1])
+                    result["output"] = variants.publish(
+                        self.owner,
+                        base,
+                        result["features"],
+                        work[1],
+                        None if base.littlebit else result["littlebit_percent"],
+                    )
                     self.owner.settings.inherit_generation(ident, result["output"])
                 self.job = dict(result, status="done", stage="Ready")
                 return dict(self.job)
@@ -310,11 +393,189 @@ class PackingJobs:
             self.thread.start()
             return dict(self.job)
 
+    def _conversion_plan(self, ident):
+        from . import formats, variants
+
+        self.owner.refresh_library()
+        model = self.owner.library.get(ident) if isinstance(ident, str) else None
+        if model is None:
+            raise ValueError("Select a model in this library.")
+        stamp = variants.fingerprint(model)
+        return model, stamp, formats.options(model, self.owner.directory)
+
+    def conversion_options(self, ident):
+        with self.owner._library_lock:
+            return self._conversion_plan(ident)[2]
+
+    def convert(self, ident, target, precision):
+        with self.lock, self.owner._library_lock:
+            if self.owner.closing.is_set() or self.job["status"] == "running":
+                raise ValueError("Finish or cancel the current job first.")
+            model, stamp, plan = self._conversion_plan(ident)
+            if (not isinstance(target, str) or not isinstance(precision, str)
+                    or target not in plan["choices"] or precision not in plan["choices"][target]):
+                raise ValueError("Choose a compatible format and precision.")
+            size = plan["choices"][target][precision]
+            if plan["free"] < size["required"]:
+                raise ValueError("Not enough free space for this conversion. The original model is unchanged.")
+            run = uuid.uuid4().hex
+            label = re.sub(r"[^\w.-]+", "-", model.name.split("/")[-1]).strip(".-")[:48] or "model"
+            dest = self.owner.directory / "Converted" / f"{label}-{target}-{precision}-{run[:8]}"
+            if dest.resolve() != dest:
+                raise ValueError("Converted models must stay inside the primary library.")
+            self.cancelled.clear()
+            self.job = dict(job_id=run, model=ident, converting=True, format=target, precision=precision,
+                            added=[], already=[], reused=False, status="running", estimated_bytes=size["bytes"],
+                            stage="Preparing conversion", processed=0, total=0)
+            self._lines.clear()
+            self._cursor = 0
+            self._log(f"Converting {model.name} · {plan['source']} → {target} · {precision}")
+            self.thread = threading.Thread(target=self._convert_format,
+                                           args=(model, stamp, dest, plan["native"]), daemon=True)
+            self.thread.start()
+            return dict(self.job)
+
+    def _convert_format(self, model, stamp, dest, native):
+        from . import variants
+        from .web import discover
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".convert-", dir=dest.parent, ignore_cleanup_errors=True) as tmp:
+                folder = Path(tmp) / dest.name
+                folder.mkdir()
+                self._run_worker([sys.executable, "-u", "-m", "littlebit_runtime.formats", str(model.path),
+                                  str(folder), self.job["format"], self.job["precision"],
+                                  "native" if native else "shared"], "Conversion")
+                if self.job["format"] == "gguf":
+                    (folder / "model.gguf").rename(folder / (dest.name + ".gguf"))
+                found = list(discover(tmp, self.owner.native_backend).values())
+                if len(found) != 1 or not found[0].available or not found[0].architecture:
+                    raise ValueError("Could not verify the converted model in the local library.")
+                path = dest / found[0].path.relative_to(folder)
+                size = sum(p.stat().st_size for p in folder.iterdir() if p.is_file())
+                with self.lock, self.owner._library_lock:
+                    if self.cancelled.is_set() or self.owner.closing.is_set():
+                        raise ValueError("Cancelled")
+                    self.owner.refresh_library()
+                    if self.owner.library.get(model.id) != model or variants.fingerprint(model) != stamp:
+                        raise ValueError("The selected model changed during conversion.")
+                    if dest.resolve() != dest or dest.exists():
+                        raise ValueError("Invalid conversion destination.")
+                    folder.rename(dest)
+                    try:
+                        self.owner.refresh_library()
+                        output = next(m.id for m in self.owner.library.values() if m.path == path and not m.source_id)
+                        self.owner.settings.inherit_generation(model.id, output)
+                    except Exception:
+                        dest.rename(folder)
+                        self.owner.refresh_library()
+                        raise
+                    self.job.update(status="done", output=output, stage="Ready", size=size)
+                    self._log(f"Completed · saved {dest.name}")
+        except Exception as exc:
+            with self.lock:
+                self.job.update(dict(status="cancelled") if self.cancelled.is_set()
+                                else dict(status="error", error=str(exc)))
+                self._log("Conversion cancelled." if self.cancelled.is_set() else f"Error: {exc}")
+
+    def retrain(self, ident, epochs):
+        from . import modes, retrain, variants
+
+        if type(epochs) is not int or not 1 <= epochs <= retrain.MAX_EPOCHS:
+            raise ValueError(f"Epochs must be a whole number from 1 to {retrain.MAX_EPOCHS}.")
+        with self.lock, self.owner._library_lock:
+            if self.owner.closing.is_set() or self.job["status"] == "running":
+                raise ValueError("Finish or cancel the current job first.")
+            self.owner.refresh_library()
+            model = self.owner.library.get(ident) if isinstance(ident, str) else None
+            if model is None:
+                raise ValueError("Select a model in this library.")
+            reason = retrain.unavailable(model)
+            if reason:
+                raise ValueError(reason)
+            plan = modes.validate_load(model, {}, False)
+            base = self.owner.library[model.source_id] if model.source_id else model
+            stamp = variants.fingerprint(base)
+            run = uuid.uuid4().hex
+            dest = variants.tuning_path(self.owner.directory, run)
+            scheduler = self.owner.scheduler
+            with scheduler.changed:
+                if scheduler.pinned:
+                    raise ValueError("Unload Local server models before retraining.")
+                if scheduler.running or scheduler.waiting or any(slot.lock.locked() for slot in scheduler.chat):
+                    raise ValueError("Finish chat requests and model loads before retraining.")
+                for slot in scheduler.chat:
+                    slot.stop()
+                self.owner.pool.reserve_training()
+            self.cancelled.clear()
+            self.job = dict(job_id=run, model=ident, features=variants.features(model),
+                            littlebit_percent=model.littlebit_percent, retraining=True, epochs=epochs,
+                            added=[], already=[], reused=False, status="running",
+                            stage="Preparing 30 training examples", processed=0, total=30 * epochs)
+            self._lines.clear()
+            self._cursor = 0
+            self._log(f"Retraining {model.name} · {model.backend}")
+            self._log(f"Epochs {epochs} · Decoder passes {plan.passes} · Latent steps {plan.latent_steps}")
+            self._log(self.job["stage"])
+            self.thread = threading.Thread(target=self._train, args=(model, base, stamp, plan, dest), daemon=True)
+            try:
+                self.thread.start()
+            except Exception:
+                self.owner.pool.finish_training()
+                self.job = {"status": "idle"}
+                raise
+            return dict(self.job)
+
+    def _train(self, model, base, stamp, plan, dest):
+        from . import variants
+        from .retrain import read_patch
+
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".training-", dir=dest.parent, ignore_cleanup_errors=True) as tmp:
+                out = Path(tmp) / "rows.safetensors"
+                command = [sys.executable, "-u", "-m", "littlebit_runtime.retrain", str(model.path),
+                           str(out), model.backend, str(self.job["epochs"]), *plan.args()]
+                if model.overlay:
+                    command += ["--overlay", str(model.overlay)]
+                if model.retrained:
+                    command += ["--previous", str(model.retrained)]
+                self._run_worker(command, "Retraining")
+                read_patch(out, 2**31)
+                with self.lock, self.owner._library_lock:
+                    if self.cancelled.is_set() or self.owner.closing.is_set():
+                        raise ValueError("Cancelled")
+                    self.owner.refresh_library()
+                    if self.owner.library.get(model.id) != model or variants.fingerprint(base) != stamp:
+                        raise ValueError("The selected model changed during retraining.")
+                    if dest.parent.resolve() != dest.parent:
+                        raise ValueError("Invalid retraining destination.")
+                    os.link(out, dest)
+                    try:
+                        key = variants.publish(self.owner, base, self.job["features"], stamp,
+                                               model.littlebit_percent, run=self.job["job_id"],
+                                               epochs=model.epochs + self.job["epochs"])
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
+                    self.owner.settings.inherit_generation(model.id, key)
+                    self.owner.pool.finish_training()
+                    self.job.update(status="done", output=key, stage="Ready", size=dest.stat().st_size)
+                    self._log(f"Completed · saved {self.owner.library[key].name}")
+        except Exception as exc:
+            with self.lock:
+                self.owner.pool.finish_training()
+                self.job.update(dict(status="cancelled") if self.cancelled.is_set()
+                                else dict(status="error", error=str(exc)))
+                self._log("Retraining cancelled." if self.cancelled.is_set() else f"Error: {exc}")
+
     def _run(self, model, action, fingerprint, dest, filename):
         from . import variants
         from .ssd import metadata
 
         overlay = action == "overlay"
+        percent = self.job["littlebit_percent"]
         try:
             parent = dest if overlay else dest.parent
             parent.mkdir(parents=True, exist_ok=True)
@@ -328,14 +589,14 @@ class PackingJobs:
                 if overlay:
                     from .overlays import validate
 
-                    validate(out, fingerprint)
+                    validate(out, out.stem)
                     current = variants.fingerprint(model)
                 else:
                     if not metadata(out)["littlebit"]:
                         raise ValueError("The conversion produced no packed factors.")
                     current = _fingerprint(model.path, action)
                     (staging / ".lmengine-pack.json").write_text(
-                        json.dumps({"source": fingerprint, "name": filename})
+                        json.dumps({"source": fingerprint, "name": filename, "littlebit_percent": percent})
                     )
                 if current != fingerprint:
                     raise ValueError("Source changed during packing. Retry with the completed checkpoint.")
@@ -362,7 +623,7 @@ class PackingJobs:
                     key = (
                         base.id
                         if variants.features(base) == target
-                        else variants.publish(self.owner, base, target, stamp)
+                        else variants.publish(self.owner, base, target, stamp, percent if overlay else None)
                     )
                     if key != base.id:
                         self.owner.settings.inherit_generation(self.job["model"], key)
@@ -379,6 +640,11 @@ class PackingJobs:
 
     def _convert(self, source, out, action):
         command = [sys.executable, "-m", "littlebit_runtime.packing", str(source), str(out), action]
+        if self.job["littlebit_percent"] is not None:
+            command.extend(["--littlebit-percent", str(self.job["littlebit_percent"])])
+        self._run_worker(command, "LittleBit conversion")
+
+    def _run_worker(self, command, label):
         env = {
             **os.environ,
             "HF_HUB_OFFLINE": "1",
@@ -408,10 +674,18 @@ class PackingJobs:
                             self.job.update(
                                 stage=event["stage"], processed=event["processed"], total=event["total"]
                             )
+                            if self.job.get("retraining"):
+                                self._log(f"Step {event['processed']}/{event['total']} · {event['stage']}")
+                            elif self.job.get("converting"):
+                                count = f" · {event['processed']}/{event['total']}" if event["total"] else ""
+                                self._log(event["stage"] + count)
                     elif line.strip():
                         diagnostics.append(line.strip()[-300:])
+                        with self.lock:
+                            if self.job.get("retraining") or self.job.get("converting"):
+                                self._log(line)
                 if process.wait():
-                    raise ValueError("LittleBit conversion failed. " + " ".join(diagnostics))
+                    raise ValueError(label + " failed. " + " ".join(diagnostics))
         finally:
             with self.lock:
                 self.process = None
@@ -421,6 +695,8 @@ class PackingJobs:
             if job_id is not None and job_id != self.job.get("job_id"):
                 raise ValueError("That conversion is no longer active.")
             if self.job["status"] == "running":
+                if (self.job.get("retraining") or self.job.get("converting")) and not self.cancelled.is_set():
+                    self._log("Cancellation requested…")
                 self.cancelled.set()
                 if self.process and self.process.poll() is None:
                     self.process.terminate()
@@ -517,7 +793,7 @@ def _close(writer):
         writer.temp_file.close()
 
 
-def initialize_gguf(source, output, progress):
+def initialize_gguf(source, output, progress, percent=None):
     import gguf
     import numpy as np
     import torch
@@ -540,7 +816,7 @@ def initialize_gguf(source, output, progress):
                 key, field.contents(), field.types[0], field.types[-1] if len(field.types) > 1 else None
             )
         _mark(writer)
-        targets = gguf_targets(reader)
+        targets = gguf_targets(reader, percent)
         total = len(targets)
         if not total:
             raise ValueError("No compatible attention or feed-forward projections found.")
@@ -563,7 +839,7 @@ def initialize_gguf(source, output, progress):
         _close(writer)
 
 
-def initialize_hf(source, output, progress):
+def initialize_hf(source, output, progress, percent=None):
     import torch
 
     sys.path.insert(0, str(ROOT / "llama.cpp"))
@@ -574,10 +850,18 @@ def initialize_hf(source, output, progress):
     upstream = get_model_class(get_model_architecture(params, ModelType.TEXT))
     if gguf.MODEL_ARCH_NAMES[upstream.model_arch] not in DENSE:
         raise ValueError("No compatible packed conversion for this decoder.")
-    depth = params.get("num_hidden_layers", 0)
-    layers = middle_layers(depth)
-    targets = {f"blk.{i}.ffn_up.weight" for i in layers} if layers else None
-    total = len(targets) if targets else depth * 7
+    depth = params.get("num_hidden_layers", params.get("n_layer", 0))
+    if percent and not depth:
+        raise ValueError("Cannot determine the layer count for custom coverage.")
+    layers = middle_layers(depth, percent)
+    total = len(layers) * (7 if percent else 1) if layers else depth * 7
+
+    def selected(name):
+        if not PROJECTION.fullmatch(name):
+            return False
+        if layers is None:
+            return True
+        return int(name.split(".")[1]) in layers and (percent is not None or name.endswith(".ffn_up.weight"))
 
     class Initialize(upstream):
         model_arch = upstream.model_arch
@@ -586,7 +870,7 @@ def initialize_hf(source, output, progress):
         def modify_tensors(self, data_torch, name, bid):
             # The upstream converter must perform the Q/K permutation first.
             for target, matrix in super().modify_tensors(data_torch, name, bid):
-                if target in targets if targets else PROJECTION.fullmatch(target):
+                if selected(target):
                     _projection(self.gguf_writer, target, matrix)
                     self.processed += 1
                     progress("Initializing binary factors", self.processed, total)
@@ -619,7 +903,11 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("action", choices=("export", "initialize", "overlay"))
+    parser.add_argument("--littlebit-percent", type=int)
     args = parser.parse_args()
+    percent = args.littlebit_percent
+    if percent is not None and (args.action == "export" or not 1 <= percent <= 100):
+        parser.error("Choose 1–100 percent for initialization or overlay conversion.")
     if (
         args.output.exists()
         or args.output.is_symlink()
@@ -634,10 +922,10 @@ def main():
         if args.action == "overlay":
             from .overlays import convert as convert_overlay
 
-            convert_overlay(args.source, args.output, _progress)
+            convert_overlay(args.source, args.output, _progress, percent)
             return
         if args.source.is_file() and args.action == "initialize":
-            initialize_gguf(args.source, args.output, _progress)
+            initialize_gguf(args.source, args.output, _progress, percent)
             return
         # A few upstream tokenizer converters opt into remote code. Override
         # that behavior only in this dedicated offline packing process.
@@ -657,7 +945,7 @@ def main():
 
                 convert(args.source, args.output, packed=True, use_temp_file=True, progress=_progress)
             else:
-                initialize_hf(args.source, args.output, _progress)
+                initialize_hf(args.source, args.output, _progress, percent)
         finally:
             if descriptor is None:
                 del AutoTokenizer.from_pretrained

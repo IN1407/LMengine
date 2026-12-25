@@ -108,7 +108,7 @@ def validate_load(model, options, use_ssd):
         not managed
         and model.backend == "mlx"
         and options.get("kv_bits") is not None
-        and (plan.mode != "off" or model.overlay or model.architecture in QWEN4)
+        and (plan.mode != "off" or model.overlay or getattr(model, "retrained", None) or model.architecture in QWEN4)
     ):
         raise ValueError("Clear manual MLX KV cache bits. Use Optimize on a supported original model for quantized KV.")
     if plan.mode != "off":
@@ -155,6 +155,10 @@ class RecurrentTransformer:
         self.plan = plan
 
     def forward_tokens(self, model, input_ids, *, state=None):
+        x, caches = self.hidden_tokens(model, input_ids, state=state)
+        return model.get_output_embeddings()(x[:, -1:, :]), caches
+
+    def hidden_tokens(self, model, input_ids, *, state=None):
         if model.config.model_type not in HF_ARCHES:
             raise ValueError("Unsupported decoder for experimental inference")
         fresh = state is None
@@ -170,4 +174,4 @@ class RecurrentTransformer:
                 x, caches[i] = result.last_hidden_state, result.past_key_values
                 if caches[i] is None:
                     raise ValueError("Decoder did not return a KV cache")
-        return model.get_output_embeddings()(x[:, -1:, :]), caches
+        return x, caches

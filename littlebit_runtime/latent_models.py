@@ -154,13 +154,17 @@ class OuroFeedback:
         self.plan = plan
 
     def forward_tokens(self, model, input_ids, state=None):
+        hidden, state = self.hidden_tokens(model, input_ids, state)
+        return model.lm_head(hidden[:, -1:, :]), state
+
+    def hidden_tokens(self, model, input_ids, state=None):
         fresh = state is None
         x = model.model.embed_tokens(input_ids)
         hidden, state = forward_hidden(model, x, state)
         if fresh:
             for _ in range(self.plan.latent_steps):
                 hidden, state = forward_hidden(model, hidden[:, -1:, :], state)
-        return model.lm_head(hidden[:, -1:, :]), state
+        return hidden, state
 
 
 def forward_hidden(model, x, state):

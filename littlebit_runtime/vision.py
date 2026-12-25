@@ -5,7 +5,6 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-import tempfile
 
 
 @lru_cache(maxsize=256)
@@ -42,25 +41,15 @@ def main():
             kwargs["lazy"] = True
         model, processor = original(*args, **kwargs)
         if qwen4:
-            from mlx_vlm.models.qwen4_exp.ple_storage import (
-                PLE_MARKER, QuantizedMMapNGramEmbedding, build_quantized_ple_manifest,
-            )
-            index = path / "model.safetensors.index.json"
-            if index.is_file() and config.get("quantization"):
-                tensors = json.loads(index.read_text()).get("weight_map", {})
-                if any(PLE_MARKER in name for name in tensors):
-                    layers = [layer for layer in model.language_model.model.layers if getattr(layer, "ple", None) is not None]
-                    if len(layers) != 1:
-                        raise ValueError("Inconsistent Qwen4 PLE layer metadata.")
-                    with tempfile.TemporaryDirectory() as tmp:
-                        manifest = Path(tmp) / "rows.json"
-                        build_quantized_ple_manifest(path, manifest)
-                        layers[0].ple.ple_embedding.ngram_embedding = QuantizedMMapNGramEmbedding(manifest, cache_rows=4096)
+            from .mlx_qwen4 import install_ple
             from .mlx_backend import materialize_weights
+
+            install_ple(model.language_model, path, config)
             materialize_weights(model)
-        arrays = {id(a): a for _, a in tree_flatten(model.parameters())}
-        size = sum(a.nbytes for a in arrays.values())
-        print(f"littlebit_model_bytes={size}", file=sys.stderr, flush=True)
+        else:
+            arrays = {id(a): a for _, a in tree_flatten(model.parameters())}
+            size = sum(a.nbytes for a in arrays.values())
+            print(f"littlebit_model_bytes={size}", file=sys.stderr, flush=True)
         return model, processor
 
     generation.load = load

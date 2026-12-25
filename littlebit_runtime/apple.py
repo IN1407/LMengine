@@ -20,7 +20,7 @@ def supported(model):
 
     if (sys.platform != "darwin" or platform.machine() != "arm64"
             or os.getenv("LMENGINE_DISABLE_RUST") == "1" or not model.available
-            or model.variant_mode not in (None, "off") or model.overlay
+            or model.variant_mode not in (None, "off") or model.overlay or getattr(model, "retrained", None)
             or not LAUNCHER.is_file()):
         return False
     if model.backend == "mlx":

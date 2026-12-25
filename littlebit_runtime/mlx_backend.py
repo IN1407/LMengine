@@ -14,7 +14,6 @@ from urllib.parse import unquote, urlsplit
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
-from mlx_lm import utils as lm_utils
 
 
 def materialize_weights(model):
@@ -38,11 +37,12 @@ def materialize_weights(model):
     print(f"littlebit_model_bytes={total}", file=sys.stderr, flush=True)
 
 
-@lru_cache(maxsize=1)
-def _sign_kernel():
+@lru_cache(maxsize=2)
+def _sign_kernel(routed):
+    bank = "size_t(experts[token]) * N" if routed else "0"
     return mx.fast.metal_kernel(
-        name="littlebit_sign_mm",
-        input_names=["x", "signs"],
+        name="littlebit_switch_mm" if routed else "littlebit_sign_mm",
+        input_names=["x", "signs", "experts"] if routed else ["x", "signs"],
         output_names=["out"],
         source="""
             // One SIMD group computes one output element. All lanes read
@@ -50,7 +50,7 @@ def _sign_kernel():
             uint lane = thread_position_in_grid.x;
             uint row = thread_position_in_grid.y;
             uint token = thread_position_in_grid.z;
-            auto words = signs + size_t(row) * ((K + 31) / 32);
+            auto words = signs + (BANK_OFFSET + size_t(row)) * ((K + 31) / 32);
             auto values = x + size_t(token) * K;
             float total = 0.0f;
             for (uint col = lane; col < K; col += 32) {
@@ -59,19 +59,21 @@ def _sign_kernel():
             }
             total = simd_sum(total);
             if (lane == 0) out[size_t(token) * N + row] = T(total);
-        """,
+        """.replace("BANK_OFFSET", bank),
     )
 
 
-def sign_matmul(x, signs):
+def sign_matmul(x, signs, indices=None):
     """Compute x @ signs.T while consuming one bit per stored weight."""
     cols = x.shape[-1]
-    rows, words = signs.shape
+    rows, words = signs.shape[-2:]
+    if indices is not None and (signs.ndim != 3 or indices.size != x.size // cols):
+        raise ValueError("Expected one expert index per input vector.")
     if signs.dtype != mx.uint32 or words != (cols + 31) // 32:
         raise ValueError("Packed matrix needs uint32 words matching the input width")
     shape = (*x.shape[:-1], rows)
-    return _sign_kernel()(
-        inputs=[x, signs],
+    return _sign_kernel(indices is not None)(
+        inputs=[x, signs] if indices is None else [x, signs, indices],
         template=[("T", x.dtype), ("K", cols), ("N", rows)],
         grid=(32, rows, x.size // cols),
         threadgroup=(32, min(8, rows), 1),
@@ -89,9 +91,12 @@ class BinaryFactors(nn.Module):
         self.rank_scale = mx.array(factor.v1, dtype=dtype) * mx.array(factor.u2, dtype=dtype)
         self.output_scale = mx.array(factor.u1, dtype=dtype)
 
-    def __call__(self, x):
-        hidden = sign_matmul(x * self.input_scale, self.v)
-        return sign_matmul(hidden * self.rank_scale, self.u) * self.output_scale
+    def __call__(self, x, indices=None):
+        def scale(values):
+            return values if indices is None else mx.expand_dims(values[indices], -2)
+
+        hidden = sign_matmul(x * scale(self.input_scale), self.v, indices)
+        return sign_matmul(hidden * scale(self.rank_scale), self.u, indices) * scale(self.output_scale)
 
 
 class PackedLinear(nn.Module):
@@ -100,7 +105,7 @@ class PackedLinear(nn.Module):
         if not factors:
             raise ValueError("LittleBit projection is missing its main factors")
         for factor in factors:
-            actual_shape = (factor.u1.size, factor.v2.size)
+            actual_shape = (*factor.u1.shape, factor.v2.shape[-1])
             if actual_shape != expected_shape:
                 raise ValueError(f"Projection shape {actual_shape} differs from model shape {expected_shape}")
         self.factors = [BinaryFactors(factor, dtype) for factor in factors]
@@ -111,6 +116,21 @@ class PackedLinear(nn.Module):
             y = y + residual(x)
         if "bias" in self:
             y = y + self.bias
+        return y
+
+
+class PackedSwitchLinear(PackedLinear):
+    """Read routed signs in place for both sorted prefill and token decoding."""
+
+    def __call__(self, x, indices, sorted_indices=False):
+        # The router supplies one index per output vector. Index the small
+        # scales only, leaving the packed matrices shared across all tokens.
+        indices = mx.clip(indices, 0, self.factors[0].u.shape[0] - 1).astype(mx.uint32)
+        y = self.factors[0](x, indices)
+        for residual in self.factors[1:]:
+            y = y + residual(x, indices)
+        if "bias" in self:
+            y = y + mx.expand_dims(self.bias[indices], -2)
         return y
 
 
@@ -129,6 +149,9 @@ class _SplitQKV(nn.Module):
 
 def load_model(path):
     """Load a local LittleBit checkpoint, strictly checking model parameters."""
+    # Import only for text models. mlx_lm.utils resets the process file
+    # limits on import, including when a vision worker only needs progress.
+    from mlx_lm import utils as lm_utils
     from .checkpoint import Checkpoint
 
     if not mx.metal.is_available():
@@ -189,6 +212,8 @@ def load_model(path):
 
 def load(path, tokenizer_path=None, *, tokenizer_config=None, return_config=False):
     """Return the model and an MLX-LM tokenizer for stream_generate/generate."""
+    from mlx_lm import utils as lm_utils
+
     try:
         model, config = load_model(path)
     except (ValueError, FileNotFoundError) as error:
@@ -254,6 +279,7 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
     import threading
     from .chat_format import raw_trace
     from .parameters import truncate_messages
+    from .reference import generation_timings
     trace_state = threading.local()
     original_generate = server.ResponseGenerator.generate
     original_response = server.APIHandler.generate_response
@@ -354,14 +380,19 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
     def traced_generate(generator, *args, **kwargs):
         trace_state.raw = None
         trace_state.first_output = None
+        trace_state.timings = None
         ctx, responses = original_generate(generator, *args, **kwargs)
         tokenizer = generator.model_provider.tokenizer
         def tracked():
             tokens = []
+            first = None
             for response in responses:
-                if trace_state.first_output is None:
+                now = time.perf_counter()
+                if first is None:
+                    first = now
                     trace_state.first_output = time.time_ns() // 1_000_000
                 tokens.append(response.token)
+                trace_state.timings = generation_timings(len(ctx.prompt), len(tokens), first, now)
                 yield response
             trace_state.raw = raw_trace(tokenizer, ctx.prompt, tokens)
         return ctx, tracked()
@@ -370,6 +401,8 @@ def _serve_configured_model(server, stack, model_path, ctx_size=None):
         result = original_response(handler, *args, **kwargs)
         finish = kwargs.get("finish_reason", args[1] if len(args) > 1 else None)
         raw = getattr(trace_state, "raw", None)
+        if handler.body.get("include_raw") and getattr(trace_state, "timings", None):
+            result.setdefault("timings", {}).update(trace_state.timings)
         if finish is not None and not handler.body.get("stream") and getattr(trace_state, "first_output", None):
             result.setdefault("timings", {})["first_output_unix_ms"] = trace_state.first_output
         if handler.body.get("include_raw") and finish is not None and raw is not None:

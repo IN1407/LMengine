@@ -88,6 +88,8 @@ def select(model, requested):
 
 def base_name(model):
     name = model.name.rsplit("/", 1)[-1]
+    if model.overlay and model.littlebit_percent:
+        name = name.removesuffix(level_suffix(model.littlebit_percent))
     if model.id.startswith("gguf/") and name.endswith(" · " + model.path.stem):
         name = model.path.stem
     if " · " in name and not model.id.startswith("gguf/"):
@@ -119,11 +121,25 @@ def directory(root):
     return path
 
 
-def overlay_path(root, stamp):
-    return directory(root) / f"{stamp}.safetensors"
+def level_suffix(percent):
+    if percent is None:
+        return ""
+    if type(percent) is not int or not 1 <= percent <= 100:
+        raise ValueError("Invalid LittleBit coverage.")
+    return f"-{percent}pct"
 
 
-def _recipe(root, base, stamp, target):
+def overlay_path(root, stamp, percent=None):
+    return directory(root) / f"{stamp}{level_suffix(percent)}.safetensors"
+
+
+def tuning_path(root, run):
+    if not isinstance(run, str) or not re.fullmatch(r"[a-f0-9]{32}", run):
+        raise ValueError("Invalid retraining identifier.")
+    return directory(root) / f"retrain-{run}.safetensors"
+
+
+def _recipe(root, base, stamp, target, percent=None, run=None, epochs=0):
     from .packing import _fingerprint
 
     mode = next(
@@ -135,14 +151,27 @@ def _recipe(root, base, stamp, target):
 
         if not supported(base):
             raise ValueError("Missing packed weights.")
-        overlay = overlay_path(root, stamp)
-        validate(overlay, stamp)
-    label = base_name(base) + "-" + "-".join(target)
+        overlay = overlay_path(root, stamp, percent)
+        validate(overlay, overlay.stem)
+    elif percent is not None:
+        raise ValueError("Coverage requires an original LittleBit source.")
+    suffix = "-".join(target) + level_suffix(percent)
+    tuning = None
+    if run is not None:
+        if type(epochs) is not int or epochs < 1:
+            raise ValueError("Invalid epoch count.")
+        tuning = tuning_path(root, run)
+        suffix += f"-retrained-{epochs}ep-{run[:8]}"
+    elif epochs:
+        raise ValueError("Missing retraining identifier.")
+    label = base_name(base) + "-" + suffix
     kind = base.id.split("/", 1)[0]
     ident = f"{kind}/.variants/{stamp[:20]}/{label}"
     record = dict(version=1, model=base.id, stamp=stamp, features=target)
     if overlay:
         record["overlay"] = _fingerprint(overlay, "overlay")
+        if percent is not None:
+            record["littlebit_percent"] = percent
     item = replace(
         base,
         id=ident,
@@ -151,15 +180,24 @@ def _recipe(root, base, stamp, target):
         variant_mode=mode,
         littlebit=base.littlebit or bool(overlay),
         overlay=overlay,
+        littlebit_percent=percent,
+        retrained=tuning,
+        epochs=epochs,
     )
-    path = directory(root) / f"{stamp}-{'-'.join(target)}.json"
+    if tuning:
+        from .retrain import MAX_PATCH, unavailable
+
+        if unavailable(item) or not 0 < tuning.stat().st_size <= MAX_PATCH:
+            raise ValueError("Unsupported retrained variant.")
+        record.update(run=run, epochs=epochs, tuning=_fingerprint(tuning, "retrain"))
+    path = directory(root) / f"{stamp}-{suffix}.json"
     return path, record, item
 
 
-def publish(owner, base, target, stamp):
+def publish(owner, base, target, stamp, percent=None, *, run=None, epochs=0):
     if fingerprint(base) != stamp:
         raise ValueError("Source changed during creation. Refresh the model library.")
-    path, record, item = _recipe(owner.directory, base, stamp, target)
+    path, record, item = _recipe(owner.directory, base, stamp, target, percent, run, epochs)
     modes.validate_load(item, {}, False)
     path.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, prefix=".staging-") as out:
@@ -198,9 +236,12 @@ def restore(root, library):
                 stamps[base.id] = fingerprint(base)
             stamp = stamps[base.id]
             target = select(base, record["features"])["features"]
-            if target == features(base):
+            if target == features(base) and not record.get("run"):
                 continue
-            expected, content, item = _recipe(root, base, stamp, target)
+            expected, content, item = _recipe(
+                root, base, stamp, target, record.get("littlebit_percent"),
+                record.get("run"), record.get("epochs", 0),
+            )
             if path == expected and content == record and item.id not in library:
                 modes.validate_load(item, {}, False)
                 library[item.id] = item

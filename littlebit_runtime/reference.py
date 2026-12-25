@@ -178,6 +178,16 @@ def _match_stop_sequence(text, stops):
     return earliest
 
 
+def generation_timings(prompt_n, count, first, last):
+    """Measure sampled tokens, including reasoning, without counting prompt processing."""
+    elapsed = last - first
+    return {
+        "prompt_n": prompt_n,
+        "predicted_n": count,
+        "predicted_per_second": (count - 1) / elapsed if count > 1 and elapsed > 0 else 0,
+    }
+
+
 class ReferenceEngine:
     def __init__(self, model, backend, tokenizer, name, ctx=4096, *, plan=InferencePlan()):
         self.plan = plan
@@ -272,6 +282,8 @@ class ReferenceEngine:
         eos_ids = () if eos is None else (eos,) if isinstance(eos, int) else tuple(eos)
         decoder = ReplyDecoder(self.tokenizer, ids, tools=bool(tools))
         generated, emitted, text, start, first = [], "", "", time.perf_counter(), None
+        last = start
+        live_timings = body.get("stream") and (body.get("include_raw") or body.get("timings_per_token"))
         finish = "length"
         holdback = max((len(s) - 1 for s in stops), default=0)
         for ident in self.generate(ids, max_tokens=max_tokens,
@@ -279,8 +291,9 @@ class ReferenceEngine:
                 repeat_penalty=repeat_penalty, repeat_last_n=repeat_last_n,
                 presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
                 seed=seed, eos_token_ids=eos_ids):
-            now = time.perf_counter()
-            first = first or now
+            last = time.perf_counter()
+            if first is None:
+                first = last
             generated.append(ident)
             if ident in eos_ids:
                 finish = "stop"
@@ -301,7 +314,10 @@ class ReferenceEngine:
             if not safe_prefix.startswith(emitted):
                 raise ValueError("Tokenizer changed an already streamed prefix")
             for chunk in decoder.deltas(safe_prefix, len(emitted)):
-                yield from calls.feed(chunk)
+                for event in calls.feed(chunk):
+                    if live_timings:
+                        event["timings"] = generation_timings(len(ids), len(generated), first, last)
+                    yield event
             emitted = safe_prefix
             if calls.done:
                 break
@@ -328,8 +344,7 @@ class ReferenceEngine:
                                       "continuous latent positions without printable token IDs.")
         info = {"inference":self.plan.describe()} if self.plan.mode != "off" else {}
         yield {**raw, **info, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
-               "timings": {"prompt_n": len(ids), "predicted_n": len(generated),
-                           "predicted_per_second": max(0, len(generated) - 1) / max(1e-9, time.perf_counter() - (first or start)),
+               "timings": {**generation_timings(len(ids), len(generated), first if first is not None else start, last),
                            "prompt_ms": ((first or start) - start) * 1000,
                            "prompt_per_second": len(ids) / max(1e-9, (first or start) - start),
                            "total_ms": elapsed * 1000}}
@@ -444,6 +459,7 @@ def main(argv, *, serve=False):
     parser.add_argument("--ctx-size", type=int, default=4096)
     if serve:
         parser.add_argument("--overlay", type=Path)
+        parser.add_argument("--retrained", type=Path)
         parser.add_argument("--prefill-step-size", type=int, default=256)
         parser.add_argument("--inference-mode", choices=("off","loop","coconut","both"), default="off")
         parser.add_argument("--loop-passes", type=int, default=2)
@@ -470,6 +486,10 @@ def main(argv, *, serve=False):
     if serve and args.overlay:
         from .overlays import install_torch
         install_torch(model, args.overlay)
+    if serve and args.retrained:
+        from .retrain import TorchHead, read_patch
+        head = TorchHead(model)
+        head.apply(*read_patch(args.retrained, head.vocab))
     tokenizer = AutoTokenizer.from_pretrained(str(args.tokenizer or args.model), local_files_only=True,
                                              trust_remote_code=args.trust_remote_code)
     arrays = {id(tensor): tensor for tensor in list(model.parameters()) + list(model.buffers())}

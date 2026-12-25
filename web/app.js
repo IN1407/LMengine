@@ -108,7 +108,7 @@ function bytes(n) {
   return (n / 1024 ** 2).toFixed(1) + " MiB";
 }
 let chatParamsEditor = null;
-let ejecting = false, loadTimer, runtimeRevision = 0;
+let ejecting = false, preloading = null, loadTimer, runtimeRevision = 0;
 const awaitingResponse = new Map();
 function watchLoad(model, controller) {
   awaitingResponse.set(controller, model);
@@ -118,7 +118,9 @@ function showWorker() {
   const panel = $("chat-worker"), bar = $("load-progress"), eject = $("eject-model");
   const loading = inventory.workers?.filter(w => w.status === "loading") || [];
   const server = inventory.server_workers?.find(w => w.active === current().model);
-  const worker = loading.find(w => w.active === current().model) || loading[0] || server || inventory;
+  const pendingLoad = preloading && {active:preloading.model, status:"loading"};
+  const worker = loading.find(w => w.active === preloading?.model) || pendingLoad ||
+    loading.find(w => w.active === current().model) || loading[0] || server || inventory;
   const busy = inventory.scheduler?.running.some(r => r.scope === "chat" && r.model === worker.active);
   const model = worker.active;
   panel.hidden = !model || inventory.unreachable || !["loading","ready"].includes(worker.status);
@@ -126,7 +128,8 @@ function showWorker() {
   const pending = worker.status === "loading";
   const cancel = $("cancel-load");
   const active = running.get(current().id);
-  const controller = pending && (awaitingResponse.get(active) === model ? active :
+  const controller = pending && (preloading?.model === model ? preloading.controller :
+    awaitingResponse.get(active) === model ? active :
     [...awaitingResponse.keys()].find(c => awaitingResponse.get(c) === model));
   cancel.hidden = !controller;
   cancel.disabled = !controller || controller.signal.aborted;
@@ -178,19 +181,56 @@ async function trackLoad() {
     if (awaitingResponse.size) loadTimer = setTimeout(trackLoad, 350);
   }
 }
+async function modelAction(path, body, signal) {
+  const res = await fetch(path, {
+    method:"POST", headers:{"Content-Type":"application/json"}, signal, body:JSON.stringify(body),
+  });
+  const data = await res.json();
+  // The workspace serves the current files even when the process predates
+  // the buttons. A missing endpoint says nothing about the checkpoint.
+  if (res.status === 404 && data.error?.message === "Unknown path") {
+    throw new Error("The running LMengine version lacks this control. Stop it in Terminal with Ctrl+C, reopen LMengine, then refresh this page.");
+  }
+  if (!res.ok) throw new Error(data.error?.message || "Model action failed.");
+  return data;
+}
+
+$("load-model").onclick = async () => {
+  const chat = current(), model = chat.model;
+  if (preloading || ejecting || !model || $("load-model").disabled) return;
+  if (chat.use_ssd && !$("ssd-budget").reportValidity()) return;
+  const controller = new AbortController();
+  preloading = {model, controller};
+  notice("");
+  watchLoad(model, controller);
+  telemetry(); updateControls();
+  try {
+    await settingsReady;
+    const data = await modelAction("/api/chat/load", {
+      model, use_ssd:Boolean(chat.use_ssd), ram_budget_gb:chat.ram_budget_gb ?? null,
+    }, controller.signal);
+    runtimeRevision++;
+    inventory = {...inventory, ...data};
+  } catch (error) {
+    notice(controller.signal.aborted ? "Model load cancelled." : error.message);
+  } finally {
+    awaitingResponse.delete(controller);
+    preloading = null;
+    telemetry(); updateControls();
+    if (pollPending) await pollPending;
+    poll();
+  }
+};
 $("eject-model").onclick = async event => {
   const model = event.currentTarget.dataset.model;
   if (ejecting || !model) return;
   ejecting = true;
   telemetry(); updateControls();
   try {
-    const res = await fetch("/api/chat/eject", {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({model})});
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error?.message || "Could not eject the model.");
+    const data = await modelAction("/api/chat/eject", {model});
     runtimeRevision++;
     inventory = {...inventory, ...data};
-    notice("Ejected " + modelName(model) + ". Send a message to load it again.");
+    notice("Ejected " + modelName(model) + ". Click Load or send a message to load it again.");
   } catch (error) { notice(error.message); }
   finally {
     ejecting = false;
@@ -216,7 +256,7 @@ function telemetry() {
   $("runtime-scheduler").hidden = !schedule || (schedule.mode === "single" && !schedule.waiting.length);
   if (schedule) $("runtime-scheduler").textContent =
     `${schedule.mode === "multi" ? "Multi-model" : "Single model"} · ${schedule.running.length} running · ${schedule.waiting.length} queued`;
-  const last = [...chat.messages].reverse().find(m => m.role === "assistant" && m.model === chat.model && m.usage);
+  const last = [...chat.messages].reverse().find(m => m.role === "assistant" && m.model === chat.model);
   const u = last?.usage || {};
   $("prompt-count").textContent = Number.isFinite(u.prompt_tokens) ? fmt.format(u.prompt_tokens) : "—";
   $("output-count").textContent = Number.isFinite(u.completion_tokens) ? fmt.format(u.completion_tokens) : "—";
@@ -357,7 +397,8 @@ function sidebar() {
     return row;
   }));
 }
-const thinkingExpanded = new Map();
+const thinkingExpanded = new WeakMap();
+const renderedThinking = new WeakMap();
 
 // Keep protocol parsing local to the model that generated each message.
 // Old conversations without template metadata use the known marker set.
@@ -472,40 +513,67 @@ function renderText(container, text) {
   container.style.whiteSpace = "pre-wrap";
   container.textContent = text;
 }
-function renderMessages() {
+function updateThinking(node, msg, {answer, reasoning, thinking}) {
+  let details = node.querySelector("details.thinking-block");
+  if (!reasoning && !thinking) {
+    details?.remove();
+    return;
+  }
+  if (!details) {
+    details = el("details", "thinking-block");
+    const summary = el("summary");
+    summary.onclick = event => {
+      event.preventDefault();
+      details.open = !details.open;
+      thinkingExpanded.set(msg, details.open);
+    };
+    details.append(summary, el("div", "reason-body"));
+    node.append(details);
+  }
+  const unfinished = thinking || !answer;
+  const live = msg.pending && unfinished;
+  const partial = !msg.pending && unfinished && (thinking || msg.stopped || msg.limited || msg.error);
+  const [summary, body] = details.children;
+  details.open = thinkingExpanded.get(msg) ?? unfinished;
+  const label = live ? "Thinking…" : partial ? "Thinking · incomplete" : "Thinking";
+  if (summary.textContent !== label) summary.textContent = label;
+  if (renderedThinking.get(body) !== reasoning) {
+    const top = body.scrollTop;
+    const follow = body.scrollHeight - top - body.clientHeight < 24;
+    renderText(body, reasoning || (live ? "Thinking…" : ""));
+    renderedThinking.set(body, reasoning);
+    if (details.open) body.scrollTop = follow ? body.scrollHeight : top;
+  }
+}
+
+function renderMessages(updated = null) {
   const chat = current(), msgBox = $("messages");
   const transcript = $("transcript"), previousScroll = transcript.scrollTop;
-  for (const detail of msgBox.querySelectorAll("details.thinking-block")) {
-    thinkingExpanded.set(detail.dataset.id, detail.open);
-  }
   $("empty-state").hidden = chat.messages.length > 0;
-  msgBox.replaceChildren(...chat.messages.map(msg => {
-    const node = el("article", "message " + msg.role);
+  function render(msg, node = el("article", "message " + msg.role)) {
     if (msg.role === "user") {
       const body=el("div", "message-body"); renderText(body, msg.content); node.append(body);
       const chips = el("div", "attachment-list");
       window.LMengineAttachments.render(chips, msg.attachments || [], false);
       node.append(chips); return node;
     }
-    const head = el("div", "message-head"); head.append(icon("mark"), document.createTextNode(modelName(msg.model) + (msg.ssd ? " · SSD" : ""))); node.append(head);
-    const {answer,reasoning,thinking} = displayParts(msg);
-    if (reasoning || thinking) {
-      const details = el("details", "thinking-block");
-      details.dataset.id = chat.id + "/" + msg.id;
-      details.open = thinkingExpanded.get(details.dataset.id) || false;
-      details.addEventListener("toggle", () => {
-        if (details.isConnected) thinkingExpanded.set(details.dataset.id, details.open);
-      });
-      const thoughtBody = el("div", "reason-body");
-      renderText(thoughtBody, reasoning || "Thinking…");
-      details.append(el("summary","", msg.pending ? "Thinking…" : "Thinking"), thoughtBody); node.append(details);
+    if (!node.firstElementChild) {
+      node.dataset.messageId = msg.id;
+      const head = el("div", "message-head");
+      head.append(icon("mark"), document.createTextNode(modelName(msg.model) + (msg.ssd ? " · SSD" : "")));
+      node.append(head);
+    } else {
+      for (const part of node.querySelectorAll(":scope > .message-body, :scope > .reply-pending, :scope > .message-meta")) part.remove();
     }
+    const parts = displayParts(msg);
+    const {answer,reasoning,thinking} = parts;
+    updateThinking(node, msg, parts);
     const body = el("div","message-body"); renderText(body,answer); node.append(body);
     if (!answer.trim() && !msg.pending && !msg.error && !msg.stopped) {
       body.textContent = reasoning ? "The model stopped after thinking without a final answer." :
         "The model returned no text. Try a shorter prompt or the original model.";
     }
-    if (!answer && !reasoning && msg.pending) node.append(el("div","reply-pending","Waiting for first token…"));
+    if (!answer && !reasoning && !thinking && msg.pending) node.append(el("div","reply-pending","Waiting for first token…"));
     const meta = el("div","message-meta");
     const status = [];
     if (msg.inference?.experimental) {
@@ -533,7 +601,14 @@ function renderMessages() {
     }
     if (meta.textContent || meta.children.length) node.append(meta);
     return node;
-  }));
+  }
+  // Keep the summary and its scroll container connected during token updates.
+  const tail = msgBox.lastElementChild;
+  if (updated && updated === chat.messages.at(-1) && updated.id === tail?.dataset.messageId) {
+    render(updated, tail);
+  } else {
+    msgBox.replaceChildren(...chat.messages.map(msg => render(msg)));
+  }
   transcript.scrollTop = followScroll ? transcript.scrollHeight : previousScroll;
 }
 function updateControls() {
@@ -541,7 +616,7 @@ function updateControls() {
   const stop = running.has(current().id);
   $("send").classList.toggle("is-stop", Boolean(stop));
   $("send").setAttribute("aria-label", stop ? "Stop generation" : "Send message");
-  $("send").disabled = !stop && (ejecting || window.LMengineQuick?.saving() ||
+  $("send").disabled = !stop && (ejecting || preloading || window.LMengineQuick?.saving() ||
     window.LMengineAttachments.isBusy(current()) ||
     (!$("prompt").value.trim() && !window.LMengineAttachments.filesFor(current()).length) ||
     !inventory.models.some(m => m.id === current().model && m.available !== false) || Boolean(inventory.unreachable));
@@ -601,9 +676,9 @@ function renderAll() {
   fitPrompt(); renderMessages(); updateControls();
   window.LMengineAttachments.refresh();
 }
-function redraw(chat) {
+function redraw(chat, reply) {
   if (chat.id === state.active && !drawFrame) drawFrame = requestAnimationFrame(() => {
-    drawFrame = null; renderMessages(); telemetry();
+    drawFrame = null; renderMessages(reply); telemetry();
   });
   saveSoon();
 }
@@ -637,7 +712,7 @@ async function send() {
   const text=$("prompt").value.trim();
   if ((!text && !window.LMengineAttachments.filesFor(chat).length) || !chat.model ||
       window.LMengineAttachments.isBusy(chat)) return;
-  if (ejecting || window.LMengineQuick?.saving()) return;
+  if (ejecting || preloading || window.LMengineQuick?.saving()) return;
   if (chat.use_ssd && !$("ssd-budget").reportValidity()) return;
   notice("");
   const model = chat.model;
@@ -714,7 +789,7 @@ async function send() {
         };
       }
       if (event.timings?.predicted_per_second > 0) reply.speed=event.timings.predicted_per_second;
-      redraw(chat);
+      redraw(chat, reply);
     });
     const count=reply.usage?.completion_tokens;
     if (!reply.speed && count > 1 && last > first) reply.speed=(count-1)*1000/(last-first);
@@ -725,7 +800,7 @@ async function send() {
     awaitingResponse.delete(controller);
     delete reply.pending;
     running.delete(chat.id); chat.updated=Date.now();
-    if (state.active === chat.id) { renderMessages(); telemetry(); }
+    if (state.active === chat.id) { renderMessages(reply); telemetry(); }
     sidebar(); updateControls(); save();
     if (pollPending) await pollPending;
     poll();

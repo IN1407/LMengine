@@ -174,10 +174,14 @@ for this run. See [runtime validation](docs/runtime-validation.md).
 
 ## Use a local folder
 
+Click **Folders** and choose **Open in Finder** on macOS or **Open in File Explorer**
+on Windows to view the primary models folder. On Linux, choose **Open in File Manager**.
+
 1. Click **Folders**, paste a full path such as `~/Models` or `/Volumes/SSD/Models`, then click **Add folder**.
 2. Choose a model if several are found. You can also choose a single checkpoint directory.
 3. In the top bar, select **Loop**, **Coconut**, **LittleBit** or any combination. You can choose the features before choosing the model.
-4. Review the proposed name and any compatibility warning. Click **Create model**. Send a message to run the selected result, or choose it later in Chat or **Local server**.
+4. For **LittleBit**, use the coverage slider on a supported source model. **Reset** restores the default for that model.
+5. Review the proposed name and any compatibility warning. Click **Create model**. Send a message to run the selected result, or choose it later in Chat or **Local server**.
 
 Additional folders are read-only sources. The primary model directory stores
 the folder list in `.lmengine-folders.json`, settings, downloads and packed copies.
@@ -186,14 +190,44 @@ drive can be removed while offline. Re-adding the same folder keeps its saved
 model settings. Scans skip hidden directories and external symlinks. Checkpoints
 that require custom Coconut code are disabled in added folders.
 
-### Loading and ejecting a model
+### Loading, ejecting and deleting models
 
-Send a message to load a model into memory. The bar under the selector tracks
-weight bytes as MLX loads them. Other backends show an activity bar while
-starting. Use **Stop** to cancel a load or reply. **Eject** releases an idle
-Chat session. **Unload** releases a model in **Local server**. When both use
-the same model, the weights stay in memory until both release it. Your chat,
-settings and model files stay in place.
+Choose a model and click **Load** beside the selector to put it in memory
+without sending a message. Sending a message also loads it on demand.
+The bar tracks weight bytes on MLX and shows activity on other backends.
+Use **Cancel** to stop a load or **Stop** to interrupt a reply.
+**Eject** releases an idle Chat session. **Unload** releases a model in
+**Local server**. When both share a model, its weights stay in memory until
+both release it. Ejecting and unloading keep your model files on disk.
+
+The **trash button** beside Load opens a preview with the files, their total
+size and any dependent variants. **Delete permanently** removes the listed
+files from the primary library. Deleting a variant keeps the original and
+weights shared by other variants. Deleting an original also removes the
+dependent variants shown in the preview. Release any affected models in
+Chat and Local server first. Chats are kept. Added folders remain read-only.
+
+### Convert a model
+
+Select an original model, click **Convert**, pick the output format and
+precision, then click **Convert copy**. The dialog estimates the output size
+and free space needed, including temporary GGUF data. **Log** follows the
+worker and **Cancel** discards unfinished output. Completed copies appear in
+the model menu and in the primary library's `Converted/` folder. The source
+is unchanged. For custom variants and retrained models, select the original
+checkpoint first. Conversion does not merge overlays or training patches.
+
+- **GGUF** supports Q4_0, Q8_0, FP16, BF16 and FP32. Use a single GGUF file.
+  Cross-format conversion needs a compatible architecture and tokenizer.
+- **MLX** supports 4-bit and 8-bit affine weights on Apple Silicon and dense
+  FP16, BF16 or FP32 weights. Some layers stay at higher precision.
+- **Safetensors** writes dense FP16, BF16 or FP32 checkpoints. Llama, Mistral,
+  Qwen2 and Qwen3 share the supported Transformers and MLX layouts. MLX-only
+  models such as Qwen4 MoE keep their native tensor layout and MLX loader.
+  The bundled GGUF exporter has no mapping for this Qwen4 MoE checkpoint.
+
+Expanding 4-bit weights to 16-bit dequantizes the values stored in the model.
+It uses more storage and cannot recover detail lost during quantization.
 
 ### Inference modes
 
@@ -202,7 +236,9 @@ For example, choose `Orchid-loop`, then press **Loop** and **Coconut**. The prev
 identifies Loop as present. **Create model** adds only Coconut and selects
 `Orchid-loop-coconut` if that chat is still idle and selected. Add **LittleBit** for
 `Orchid-loop-coconut-littlebit`. Order of selection makes no difference. Repeating
-a combination reuses the result. Selecting only present features makes no new files.
+a combination at the same coverage reuses the result. Changing LittleBit coverage
+on an MLX or Transformers overlay builds from the original weights and preserves
+the previous variant. For a packed GGUF, select the original to change coverage.
 
 | Feature | What runs | Default |
 | --- | --- | --- |
@@ -319,7 +355,15 @@ Token counting and generation use the same template options.
 
 Chat remembers each reply's formatting when you switch models. It hides known
 turn markers, renders Markdown and puts model-provided reasoning in expandable
-**Thinking** blocks. The thinking toggle appears for templates that support it.
+**Thinking** blocks. A block opens as reasoning arrives. You can collapse it
+while generation continues. If you stop the reply or hit the token limit
+during thinking, the partial text stays available. The thinking toggle
+appears for templates that support it.
+
+LittleBit shows live generation speed in the Runtime panel and beneath the
+reply once two tokens have been sampled. The rate includes reasoning tokens
+and excludes prompt processing. Stopping early keeps the latest measurement.
+
 Each new assistant reply has a **Raw** button showing the complete token-decoded prompt
 and sampled response, including special and stopping tokens. Raw traces are
 saved with chat history in browser storage. They become available when
@@ -493,19 +537,64 @@ It omits message bodies and trims the oldest entries at 5 MiB.
 weights, the offline worker initializes two low-rank binary terms per selected
 projection. The second fits the residual. No fine-tuning occurs.
 
+The slider sets the share of eligible weights to process, counted in whole
+projection banks, projections or layers. RAM savings depend on their shapes
+and original precision. The preview estimates the change in weight memory for
+overlays and shows the additional disk space for a new file. Higher coverage
+can take considerably longer and reduce answer quality.
+
+- On MLX Qwen4, **0%** keeps the existing shared-expert-only default. Increasing
+  coverage adds routed expert banks, starting near the middle of the decoder.
+  **100%** includes all supported routed banks. Attention, routers and embeddings
+  keep their original weights. A 25% variant is named `Orchid-littlebit-25pct`.
+- Other supported MLX and Transformers overlays default to all eligible
+  projections. Lower the slider to pack fewer projections.
 - A compatible single GGUF or dense Llama, Qwen2 or Qwen3 safetensors checkpoint
-  produces a separate GGUF under `LittleBit/`. At eight layers or more the worker
-  packs only the middle eighth of feed-forward up projections, rounded up.
-  Smaller graphs use the supported attention and feed-forward projections.
-- Supported MLX and other Transformers safetensors models use a separate file
-  of packed projections. Qwen4 uses shared experts only. Keep the original
-  checkpoint available for the other weights.
+  produces a separate GGUF under `LittleBit/`. **Auto** packs the middle eighth
+  of feed-forward up projections on models with eight or more layers and all
+  supported projections on smaller models. A custom percentage packs supported
+  attention and feed-forward projections in that share of the middle layers.
 - The primary library stores recipes and packed overlays in `.lmengine-variants/`.
   Loop and Coconut share weights. The app checks source identity on each scan
   and hides dependent recipes if their source disappears or changes.
 
 The worker shows conversion progress. Keep room for staging and the output.
 **Cancel** stops an unfinished conversion. The app leaves source files intact.
+
+### Retrain a variant
+
+Select an existing LittleBit, Loop or Coconut variant and choose **Retrain**.
+Set **Epochs** from 1 to 100. Each epoch runs all [30 local examples](data/qwen4_qat/README.md)
+once, with one update per conversation. Start with one epoch. A set this
+small can overfit quickly. The progress bar shows the current epoch, the
+latest conversation’s loss and the number of completed steps.
+
+Click **Log** beside the progress bar for live worker output, including step
+loss, mean loss and elapsed time per epoch. Turn off **Auto-scroll** to read
+earlier lines or choose **Copy** to copy the displayed log. Closing the log
+leaves training running. The latest 4,096 lines stay in memory until another
+model job starts or LMengine restarts.
+
+Training runs offline. Starting a job ejects idle Chat models to free memory.
+Finish any active requests and unload pinned Local server models first.
+**Cancel** discards the unfinished run. A completed run appears in the model
+menu as a separate variant. Select it and choose **Retrain** again to continue
+from its learned weights. The name shows the cumulative epoch count.
+
+The worker uses the selected decoder, including its exact LittleBit overlay,
+Loop passes and Coconut feedback. It fine-tunes output rows for assistant
+tokens and keeps the decoder blocks frozen. Models with tied input and output
+weights also use those rows for token lookup. Affine MLX output layers learn
+group scales and offsets with fixed packed codes. Updated rows are stored
+separately under `.lmengine-variants/` and applied at the original precision.
+Qwen4 uses the dataset’s verified tokens and assistant masks. Other supported
+models tokenize the conversations locally.
+
+Supported paths include MLX text variants with dense or affine heads,
+Transformers variants with standard linear output layers and Ouro.
+GGUF and custom Coconut Gemma workers do not support Retrain.
+
+### Command-line export
 
 For command-line export of an existing LittleBit checkpoint and tokenizer:
 

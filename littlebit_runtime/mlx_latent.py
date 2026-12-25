@@ -57,15 +57,18 @@ def _hidden(model, input_ids, cache, input_embeddings=None):
     return model.model(input_ids, cache=cache, input_embeddings=input_embeddings)
 
 
-def _logits(model, hidden):
+def _head(model):
     if model.model_type == "gpt2":
-        return model.model.wte.as_linear(hidden)
-    if model.args.tie_word_embeddings:
-        return model.model.embed_tokens.as_linear(hidden)
-    return model.lm_head(hidden)
+        return model.model.wte
+    return model.model.embed_tokens if model.args.tie_word_embeddings else model.lm_head
 
 
-def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
+def _logits(model, hidden):
+    head = _head(model)
+    return head.as_linear(hidden) if hasattr(head, "as_linear") else head(hidden)
+
+
+def recurrent_hidden(model, input_ids, plan, state=None, batch_size=256):
     """Share weights, never cache objects. Latent vectors advance all passes once."""
     _check_model(model)
     fresh = state is None
@@ -86,6 +89,11 @@ def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
             for cache in caches:
                 hidden = _hidden(model, dummy, cache, input_embeddings=hidden)
             mx.eval(hidden)
+    return hidden, caches
+
+
+def recurrent_forward(model, input_ids, plan, state=None, batch_size=256):
+    hidden, caches = recurrent_hidden(model, input_ids, plan, state, batch_size)
     scores = _logits(model, hidden[:, -1:, :])
     mx.eval(scores)
     return scores, caches
@@ -171,6 +179,10 @@ def serve_modes(args, plan):
                 tokens = token.astype(mx.int32).reshape(1, 1)
 
     model, tokenizer, config = load_decoder(args.model, args.overlay)
+    if getattr(args, "retrained", None):
+        from .retrain import MLXHead, read_patch
+        head = MLXHead(model)
+        head.apply(*read_patch(args.retrained, head.vocab))
     native_ctx = config.get("max_position_embeddings") or config.get("n_positions") or args.ctx_size
     engine = MLXEngine(model, None, tokenizer, args.alias or args.model.name, min(args.ctx_size, native_ctx))
     engine.plan = plan

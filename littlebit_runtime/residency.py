@@ -33,6 +33,18 @@ class WorkerPool:
     def __init__(self):
         self._lock = threading.RLock()
         self._models = {}
+        self._training = False
+
+    def reserve_training(self):
+        """Never load a second copy alongside a resident chat or API model."""
+        with self._lock:
+            if self._models or self._training:
+                raise LoadConflict("Eject loaded chat models and unload Local server models before retraining.")
+            self._training = True
+
+    def finish_training(self):
+        with self._lock:
+            self._training = False
 
     def release(self, slot):
         with self._lock:
@@ -49,6 +61,8 @@ class WorkerPool:
 
     def _match(self, slot, model, use_ssd, budget, load_options, capacity):
         """Resolve compatible settings under the pool lock, without changing any leases."""
+        if self._training:
+            raise LoadConflict("Finish or cancel retraining before loading a model.")
         ctx, _, _, options = split_load_options(load_options, slot.ctx)
         if options:
             modes.validate_load(model, {**options, "context_length": ctx}, use_ssd)

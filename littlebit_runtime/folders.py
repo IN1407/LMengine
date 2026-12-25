@@ -7,6 +7,8 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 
@@ -37,6 +39,24 @@ class ModelFolders:
     @property
     def roots(self):
         return [self.primary, *self.extra]
+
+    @property
+    def file_manager(self):
+        return {"darwin": "Finder", "win32": "File Explorer"}.get(sys.platform, "File Manager")
+
+    def open_primary(self):
+        """Open only the configured models directory on the machine running LMengine."""
+        if not self.available(self.primary):
+            raise ValueError("The primary models folder is unavailable.")
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(self.primary))
+            else:
+                opener = "/usr/bin/open" if sys.platform == "darwin" else "xdg-open"
+                subprocess.run([opener, str(self.primary)], check=True, timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"Could not open the models folder in {self.file_manager}.") from exc
 
     def change(self, body):
         if not isinstance(body, dict) or body.get("action") not in ("add", "remove"):
@@ -110,6 +130,7 @@ class ModelFolders:
             return [k for k, m in library.items() if m.path.is_relative_to(root)]
 
         return {
+            "file_manager": self.file_manager,
             "folders": [
                 {
                     "path": str(r),

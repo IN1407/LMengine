@@ -28,6 +28,8 @@
     <symbol id="i-menu" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
     <symbol id="i-eject" viewBox="0 0 24 24"><path d="m4 14 8-10 8 10zM4 19h16"/></symbol>
+    <symbol id="i-load" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3z"/></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-14-2 18"/></symbol>
@@ -71,7 +73,18 @@
             <button id="mode-littlebit" type="button" aria-pressed="false">LittleBit</button>
           </div>
           <label class="model-select"><svg><use href="#i-chip"/></svg><select id="models" aria-label="Model for this conversation"><option value="">Loading models…</option></select><svg class="down"><use href="#i-chevron"/></svg></label>
-          <button id="create-variant" type="button" aria-describedby="quick-note" disabled>Create model</button>
+          <button id="load-model" type="button" title="Load the selected model into RAM" disabled><svg aria-hidden="true"><use href="#i-load"/></svg><span id="load-model-label">Load</span></button>
+          <button id="retrain-model" type="button" hidden>Retrain</button>
+          <button id="convert-model" type="button" aria-haspopup="dialog" aria-controls="convert-dialog" disabled>Convert</button>
+          <button id="delete-model" type="button" title="Delete selected model" aria-label="Delete selected model" disabled><svg aria-hidden="true"><use href="#i-trash"/></svg></button>
+          <button id="create-variant" type="button" aria-describedby="quick-note" hidden disabled>Create model</button>
+        </div>
+        <div id="littlebit-control" hidden>
+          <label for="littlebit-percent" id="littlebit-label">LittleBit coverage</label>
+          <input id="littlebit-percent" type="range" min="0" max="100" step="1" value="0" aria-describedby="littlebit-detail">
+          <output for="littlebit-percent" id="littlebit-value"></output>
+          <button type="button" id="littlebit-reset" aria-label="Reset LittleBit coverage to default">Reset</button>
+          <span id="littlebit-detail"></span>
         </div>
         <p id="quick-note" aria-live="polite">Choose one or more features to create a model.</p>
         <div id="chat-worker" hidden>
@@ -87,7 +100,8 @@
           <button id="eject-model" type="button" hidden><svg><use href="#i-eject"/></svg>Eject</button>
         </div>
         <div id="packing-job" hidden>
-          <span id="packing-stage" role="status"></span><progress id="packing-progress" aria-label="Conversion progress"></progress>
+          <span id="packing-stage" role="status"></span><progress id="packing-progress" aria-label="Model job progress"></progress>
+          <button id="retrain-log" type="button" aria-haspopup="dialog" aria-controls="training-log-dialog" hidden>Log</button>
           <button id="packing-cancel" type="button">Cancel</button>
         </div>
       </section>
@@ -107,6 +121,82 @@
       <footer><div class="composer-wrap"><div id="notice" role="status" hidden></div><div id="model-compatibility" role="status" hidden style="padding:10px;color:#aac5e8;font-size:13px"></div><div id="attachments" class="attachment-list" aria-label="Attachments" hidden></div><input id="attachment-input" type="file" multiple hidden><form id="composer"><button id="attach" type="button" aria-label="Attach files and images" title="Attach files and images">+</button><textarea id="prompt" rows="1" aria-label="Message" placeholder="Message your model…"></textarea><button id="send" type="submit" aria-label="Send message"><svg><use href="#i-arrow"/></svg><span class="stop-icon"></span></button></form><div class="composer-hint"><span><b>Return</b> to send <i>·</i> <b>Shift + Return</b> for a new line</span><span class="local-badge"><i></i> Local session</span></div></div></footer>
     </main>
   </div>
+  <dialog id="training-log-dialog" aria-labelledby="training-log-title">
+    <h2 id="training-log-title">Training log</h2>
+    <div id="training-log-state" role="status"></div>
+    <pre id="training-log-output" tabindex="0" aria-label="Retraining output"></pre>
+    <div class="dialog-actions">
+      <label><input type="checkbox" id="training-log-follow" checked> Auto-scroll</label>
+      <button id="training-log-copy" type="button">Copy</button>
+      <button id="training-log-close" type="button" autofocus>Close</button>
+    </div>
+  </dialog>
+  <dialog id="convert-dialog" aria-labelledby="convert-title">
+    <form id="convert-form">
+      <h2 id="convert-title">Convert model</h2>
+      <strong id="convert-name"></strong>
+      <p id="convert-source" role="status"></p>
+      <div id="convert-options" hidden>
+        <div class="convert-fields">
+          <label>Output format
+            <select id="convert-format">
+              <option value="gguf">GGUF</option>
+              <option value="mlx">MLX</option>
+              <option value="safetensors">Safetensors</option>
+            </select>
+          </label>
+          <label>Precision<select id="convert-precision"></select></label>
+        </div>
+        <p id="convert-description"></p>
+        <div class="convert-space" aria-live="polite">
+          <div>Estimated output <strong id="convert-size"></strong></div>
+          <div>Space needed <strong id="convert-required"></strong></div>
+          <div>Available <strong id="convert-free"></strong></div>
+          <p id="convert-warning" hidden></p>
+        </div>
+        <p id="convert-reasons"></p>
+      </div>
+      <div class="dialog-actions">
+        <button id="convert-cancel" type="button">Cancel</button>
+        <button id="convert-start" type="submit" disabled>Convert copy</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="retrain-dialog" aria-labelledby="retrain-title" aria-describedby="retrain-info">
+    <form id="retrain-form">
+      <h2 id="retrain-title">Retrain model</h2>
+      <strong id="retrain-name"></strong>
+      <p id="retrain-features"></p>
+      <p id="retrain-info">Fine-tune the output layer on 30 local examples. The new model keeps the same quantization and features. The original stays available.</p>
+      <div class="epoch-row">
+        <label for="retrain-epochs">Epochs</label>
+        <input id="retrain-epochs" type="number" min="1" max="100" step="1" value="1" required>
+        <output id="retrain-steps" for="retrain-epochs"></output>
+      </div>
+      <p id="retrain-residency"></p>
+      <div class="dialog-actions">
+        <button id="retrain-cancel" type="button">Cancel</button>
+        <button id="retrain-start" type="submit">Start retraining</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="delete-model-dialog" aria-labelledby="delete-model-title" aria-describedby="delete-model-copy">
+    <h2 id="delete-model-title">Delete model?</h2>
+    <strong id="delete-model-name"></strong>
+    <p id="delete-model-copy"></p>
+    <section id="delete-dependents" hidden>
+      <strong>These variants will also be deleted</strong>
+      <ul id="delete-variants"></ul>
+    </section>
+    <details id="delete-details">
+      <summary id="delete-file-summary"></summary>
+      <ul id="delete-files"></ul>
+    </details>
+    <div class="dialog-actions">
+      <button id="delete-model-cancel" type="button" autofocus>Cancel</button>
+      <button id="delete-model-confirm" type="button">Delete permanently</button>
+    </div>
+  </dialog>
   <dialog id="folders-dialog" aria-labelledby="folders-title">
     <header class="params-header"><div><div class="params-kicker">LOCAL LIBRARY</div>
       <h2 id="folders-title">Model folders</h2><p>Scan a folder of models or point directly to one checkpoint.</p></div>
